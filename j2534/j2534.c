@@ -80,7 +80,7 @@ int8_t LAST_ERROR[LE_LEN];
 int littleEndian = TRUE;
 int write_log = FALSE;
 int8_t log_msg[LM_LEN];
-unsigned long rx_buf_idx = 0;
+//unsigned long rx_buf_idx = 0;
 char fw_version[MAX_LEN];
 FILE *logfile;
 connection_t con[1];
@@ -97,6 +97,24 @@ enum rx_msg_type {
 	NORM_MSG_START_IND = 0x80,
 	TX_LB_START_IND = 0xA0,
 };
+
+
+typedef enum _tactrix_resp_e {
+	TACTRIX_RESP_NONE = 0,
+	TACTRIX_RESP_OK,
+	TACTRIX_RESP_ERR,
+	TACTRIX_RESP_EXPECT,
+	TACTRIX_RESP_UNKNOWN
+} TACTRIX_RESP_E;
+
+typedef struct _tactrix_resp {
+	TACTRIX_RESP_E type;
+	uint32_t code;
+	uint32_t extra;
+} TACTRIX_RESP;
+
+#define TACTRIX_MAX_CMD_RESP 32
+#define TACTRIX_EXT_ID_FLAG 0x00000100UL
 
 static void writelog(const char *str)
 {
@@ -408,12 +426,345 @@ static int read_queue_msg(PASSTHRU_MSG *mBuf)
 	return FALSE;
 }
 
+
+static void free_tactrix_resps(TACTRIX_RESP **resps)
+{
+	unsigned int i = 0;
+
+	if (!resps)
+		return;
+
+	for (; resps[i]; i++)
+		free(resps[i]);
+
+	free(resps);
+}
+
+static TACTRIX_RESP *new_tactrix_resp(TACTRIX_RESP_E type, uint32_t code, uint32_t extra)
+{
+	TACTRIX_RESP *resp = (TACTRIX_RESP *)calloc(1, sizeof(*resp));
+
+	if (!resp)
+		return NULL;
+
+	resp->type = type;
+	resp->code = code;
+	resp->extra = extra;
+	return resp;
+}
+
+static int add_tactrix_resp(TACTRIX_RESP **resps, unsigned int *resp_count,
+	TACTRIX_RESP_E type, uint32_t code, uint32_t extra)
+{
+	if (*resp_count >= TACTRIX_MAX_CMD_RESP)
+	{
+		if (write_log)
+			writelog("\tToo many command responses in one USB buffer\n");
+		return FALSE;
+	}
+
+	resps[*resp_count] = new_tactrix_resp(type, code, extra);
+	if (!resps[*resp_count])
+	{
+		if (write_log)
+			writelog("\tFailed to allocate command response\n");
+		return FALSE;
+	}
+
+	if (write_log)
+	{
+		snprintf(log_msg, LM_LEN,
+			"\tQueued command response: type=%d code=%u extra=%u\n",
+			resps[*resp_count]->type,
+			resps[*resp_count]->code,
+			resps[*resp_count]->extra);
+		writelog(log_msg);
+	}
+
+	(*resp_count)++;
+	return TRUE;
+}
+
+static const char *tactrix_msg_type_name(uint8_t packet_type)
+{
+	switch (packet_type)
+	{
+	case NORM_MSG:
+		return "RX";
+	case TX_DONE:
+		return "TX Done";
+	case TX_LB_MSG:
+		return "LB";
+	case RX_MSG_END_IND:
+		return "RX End";
+	case EXT_ADDR_MSG_END_IND:
+		return "Ext Addr RX End";
+	case LB_MSG_END_IND:
+		return "LB End";
+	case NORM_MSG_START_IND:
+		return "RX Start";
+	case TX_LB_START_IND:
+		return "TX LB Start";
+	default:
+		return "Unknown";
+	}
+}
+
+static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
+	uint16_t offset, uint16_t *frame_len)
+{
+	const uint8_t *p = data + offset;
+	uint8_t channel_id;
+	uint8_t packet_type;
+	uint8_t packet_type_raw;
+	uint8_t is_ext;
+	uint8_t pkt_len;
+	unsigned long dataSize = 0;
+	PASSTHRU_MSG *msgBuf = NULL;
+
+	if (data_len - offset < 5)
+		return FALSE;
+
+	channel_id = p[2];
+	pkt_len = p[3];
+	packet_type_raw = p[4];
+	*frame_len = (uint16_t)pkt_len + 4;
+
+	if (data_len - offset < *frame_len)
+		return FALSE;
+
+	msgBuf = (PASSTHRU_MSG *)calloc(1, sizeof(*msgBuf));
+	if (!msgBuf)
+		return FALSE;
+
+	packet_type = packet_type_raw;
+	is_ext = packet_type & 0x02;
+	packet_type &= ~0x02;
+
+	msgBuf->ProtocolID = con->protocol_id;
+	msgBuf->TxFlags = is_ext ? TACTRIX_EXT_ID_FLAG : 0UL;
+
+	if (packet_type == TX_DONE)
+	{
+		msgBuf->Timestamp = parse_ts(p + 5);
+		if (channel_id == ISO15765)
+		{
+			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
+			dataSize = msgBuf->DataSize + (pkt_len - 5);
+			msgBuf->DataSize = dataSize;
+			msgBuf->ExtraDataIndex = 0;
+			msgBuf->RxStatus = 8;
+		}
+	}
+	else if (packet_type == TX_LB_START_IND || packet_type == NORM_MSG_START_IND)
+	{
+		msgBuf->Timestamp = parse_ts(p + 5);
+		if (channel_id == CAN || channel_id == ISO15765)
+		{
+			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
+			dataSize = msgBuf->DataSize + (pkt_len - 5);
+			msgBuf->DataSize = dataSize;
+			msgBuf->ExtraDataIndex = 0;
+			msgBuf->RxStatus = 2;
+		}
+		else if (channel_id == ISO9141 || channel_id == ISO14230)
+		{
+			msgBuf->DataSize = 0;
+			msgBuf->ExtraDataIndex = 0;
+			msgBuf->RxStatus = 2;
+		}
+	}
+	else if (packet_type == TX_LB_MSG || packet_type == NORM_MSG)
+	{
+		msgBuf->RxStatus = (packet_type == TX_LB_MSG) ? 1 : 0;
+		if (is_ext)
+			msgBuf->RxStatus |= TACTRIX_EXT_ID_FLAG;
+
+		if (channel_id == CAN || channel_id == ISO15765)
+		{
+			msgBuf->Timestamp = parse_ts(p + 5);
+			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
+			dataSize = msgBuf->DataSize + (pkt_len - 5);
+			msgBuf->DataSize = dataSize;
+			msgBuf->ExtraDataIndex = dataSize;
+		}
+		else if (channel_id == ISO9141 || channel_id == ISO14230)
+		{
+			datacopy(msgBuf, (const int8_t *)p, 0, 5, (pkt_len - 1));
+			dataSize = msgBuf->DataSize + (pkt_len - 1);
+			msgBuf->DataSize = dataSize;
+			msgBuf->ExtraDataIndex = dataSize;
+		}
+	}
+	else if (packet_type == RX_MSG_END_IND || packet_type == EXT_ADDR_MSG_END_IND || packet_type == LB_MSG_END_IND)
+	{
+		msgBuf->Timestamp = parse_ts(p + 5);
+		if (channel_id == CAN || channel_id == ISO15765)
+		{
+			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
+			dataSize = msgBuf->DataSize + (pkt_len - 5);
+			msgBuf->DataSize = dataSize;
+			msgBuf->ExtraDataIndex = dataSize;
+			msgBuf->RxStatus = 0;
+		}
+	}
+	else
+	{
+		if (write_log)
+		{
+			snprintf(log_msg, LM_LEN,
+				"\tUnprocessed ar%c packet type: raw=%02X masked=%02X len=%u\n",
+				channel_id, packet_type_raw, packet_type, pkt_len);
+			writelog(log_msg);
+			writelog("\t\t");
+			writelogmsg(p, 0, *frame_len);
+			writelog("\n");
+		}
+		free(msgBuf);
+		return TRUE;
+	}
+
+	if (write_log)
+	{
+		snprintf(log_msg, LM_LEN,
+			"\tDecoded ar%c %s Msg: len=%u frame_len=%u ts:%08lX DataSize:%lu RxStatus:%08lX\n",
+			channel_id, tactrix_msg_type_name(packet_type), pkt_len, *frame_len,
+			msgBuf->Timestamp, msgBuf->DataSize, msgBuf->RxStatus);
+		writelog(log_msg);
+		writelogpassthrumsg(msgBuf);
+	}
+
+	if (!queue_msg(msgBuf))
+	{
+		free(msgBuf);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
+static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
+	uint8_t **last, uint16_t *lastn)
+{
+	uint16_t bytes_processed = 0;
+	unsigned int resp_count = 0;
+	TACTRIX_RESP **resps = NULL;
+
+	if (last)
+		*last = (uint8_t *)buff;
+	if (lastn)
+		*lastn = 0;
+
+	resps = (TACTRIX_RESP **)calloc(TACTRIX_MAX_CMD_RESP + 1, sizeof(*resps));
+	if (!resps)
+		return NULL;
+
+	while (bytes_processed < bufflen)
+	{
+		const uint8_t *p = buff + bytes_processed;
+		uint16_t remaining = bufflen - bytes_processed;
+
+		if (remaining < 3)
+			break;
+
+		if (p[0] != 0x61 || p[1] != 0x72) /* 'a', 'r' */
+		{
+			if (write_log)
+			{
+				snprintf(log_msg, LM_LEN,
+					"\tUnexpected incoming prefix at offset %u: %02X %02X\n",
+					bytes_processed, p[0], p[1]);
+				writelog(log_msg);
+			}
+			break;
+		}
+
+		if (p[2] == con->channel)
+		{
+			uint16_t frame_len = 0;
+
+			if (!decode_ar_channel_msg(buff, bufflen, bytes_processed, &frame_len))
+				break;
+
+			bytes_processed += frame_len;
+			continue;
+		}
+
+		if (p[2] == 0x6F) /* 'o': aro\r\n */
+		{
+			if (remaining < 5)
+				break;
+
+			if (p[3] == 0x0D && p[4] == 0x0A)
+			{
+				if (!add_tactrix_resp(resps, &resp_count, TACTRIX_RESP_OK, 0, 0))
+					break;
+				bytes_processed += 5;
+				continue;
+			}
+		}
+
+		if (p[2] == 0x65) /* 'e': are <decimal>\r\n */
+		{
+			char errbuf[16];
+			uint16_t i = 4;
+			uint16_t n = 0;
+			unsigned long errnum = 0;
+
+			if (remaining < 6 || p[3] != 0x20)
+				break;
+
+			while (i < remaining && p[i] != 0x0D && n < (sizeof(errbuf) - 1))
+				errbuf[n++] = (char)p[i++];
+
+			if (i + 1 >= remaining)
+				break;
+
+			if (p[i] != 0x0D || p[i + 1] != 0x0A)
+				break;
+
+			errbuf[n] = '\0';
+			errno = 0;
+			errnum = strtoul(errbuf, NULL, 10);
+			if (!is_valid(errnum))
+				break;
+
+			if (!add_tactrix_resp(resps, &resp_count, TACTRIX_RESP_ERR, (uint32_t)errnum, 0))
+				break;
+
+			bytes_processed += i + 2;
+			continue;
+		}
+
+		if (write_log)
+		{
+			snprintf(log_msg, LM_LEN,
+				"\tUnknown non-channel response at offset %u: ar%c\n",
+				bytes_processed, p[2]);
+			writelog(log_msg);
+		}
+
+		if (!add_tactrix_resp(resps, &resp_count, TACTRIX_RESP_UNKNOWN, p[2], 0))
+			break;
+
+		break;
+	}
+
+	if (last)
+		*last = (uint8_t *)(buff + bytes_processed);
+	if (lastn)
+		*lastn = bytes_processed;
+
+	return resps;
+}
+
 /*
   Flush the receive FIFO queue.
 */
 static void flush_queue()
 {
 	fifo_msg_t *current = NULL;
+	unsigned int nm = 0U;
 	while (fifo_head)
 	{
 		current = fifo_head;
@@ -421,9 +772,13 @@ static void flush_queue()
 			free(current->pt_msg);
 		fifo_head = current->next_in_q;
 		free(current);
+		++nm;
 	}
 	if (write_log)
-		writelog("\tReceive FIFO queue flushed\n");
+	{
+		snprintf(log_msg, LM_LEN, "\tFlushed %u messages from recv FIFO\n", nm);
+		writelog(log_msg);
+	}
 }
 
 /*
@@ -480,6 +835,7 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 			writelog("\n");
 		}
 	}
+
 	if (r != LIBUSB_SUCCESS)
 	{
 		if (write_log)
@@ -489,64 +845,84 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 		}
 		snprintf(LAST_ERROR, LE_LEN,
 			"USB data transfer error sending %d bytes: %s", (int)len, libusb_error_name(r));
+		return r;
 	}
-	else
+
+	if (timeout > 0) // expect a reply otherwise return without reading
 	{
-		if (timeout > 0) // expect a reply otherwise return without reading
+		int need_aro = TRUE;
+		int need_exp = FALSE;
+		int bytes_read = 0;
+		int get_next = TRUE;
+
+		// If expect value is passed then the check for ARO is not required
+		if (expect)
 		{
-			int need_aro = TRUE;
-			int need_exp = FALSE;
-			// If expect value is passed then the check for ARO is not required
-			if (expect)
+			need_exp = TRUE;
+			need_aro = FALSE;
+		}
+
+		while (get_next)
+		{
+			uint8_t *last = NULL;
+			uint16_t processed = 0;
+			TACTRIX_RESP **resps = NULL;
+			unsigned int i = 0;
+
+			r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
+				data, capacity, &bytes_read, timeout);
+			if (bytes_read < capacity)
+				data[bytes_read] = '\0';
+
+			if (r != LIBUSB_SUCCESS)
 			{
-				need_exp = TRUE;
-				need_aro = FALSE;
-			}
-
-			int bytes_read = 0;
-			int get_next = TRUE;
-			while (get_next)
-			{
-				r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
-					data, capacity, &bytes_read, timeout);
-				if (bytes_read < capacity)
-					data[bytes_read] = '\0';
-
-				if (r != LIBUSB_SUCCESS)
-				{
-					if (write_log)
-					{
-						snprintf(log_msg, LM_LEN, "\tReceive Error: %s\n", libusb_error_name(r));
-						writelog(log_msg);
-					}
-					snprintf(LAST_ERROR, LE_LEN, "USB data transfer error: %s", libusb_error_name(r));
-					return r;
-				}
-
 				if (write_log)
 				{
-					writelog("\tUSB stream Rcvd:\n\t\t");
-					if (bytes_read > 0)
-						writelogmsg(data, 0, bytes_read);
-					else
-						writelog("bytes_read: 0, USB stream Rcvd");
-					writelog("\n");
+					snprintf(log_msg, LM_LEN, "\tReceive Error: %s\n", libusb_error_name(r));
+					writelog(log_msg);
+				}
+				snprintf(LAST_ERROR, LE_LEN, "USB data transfer error: %s", libusb_error_name(r));
+				return r;
+			}
+
+			if (write_log)
+			{
+				writelog("\tUSB stream Rcvd:\n\t\t");
+				if (bytes_read > 0)
+					writelogmsg(data, 0, bytes_read);
+				else
+					writelog("bytes_read: 0, USB stream Rcvd");
+				writelog("\n");
+			}
+
+			if (bytes_read > 0)
+			{
+				resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
+				if (write_log)
+				{
+					snprintf(log_msg, LM_LEN,
+						"\tProcessed incoming USB bytes: %u/%d\n", processed, bytes_read);
+					writelog(log_msg);
 				}
 
-				if (data[2] == 0x65)	// e
+				for (i = 0; resps && resps[i]; i++)
 				{
-					unsigned long errnum = strtoul(data + 4, NULL, 10);
-					if (is_valid(errnum))
+					if (resps[i]->type == TACTRIX_RESP_ERR)
 					{
-						snprintf(LAST_ERROR, LE_LEN, "Error: J2534 device comms error: %lu", errnum);
-						return errnum;
+						uint32_t errcode = resps[i]->code;
+						snprintf(LAST_ERROR, LE_LEN,
+							"Error: J2534 device comms error: %u", errcode);
+						if (write_log)
+						{
+							snprintf(log_msg, LM_LEN,
+								"\tCommand error response: are %u\n", errcode);
+							writelog(log_msg);
+						}
+						free_tactrix_resps(resps);
+						return (int)errcode;
 					}
-				}
 
-				if (need_aro)
-				{
-					int aro_pos = pattern_search(data, bytes_read, "aro\r\n");
-					if (aro_pos >= 0)
+					if (need_aro && resps[i]->type == TACTRIX_RESP_OK)
 					{
 						need_aro = FALSE;
 						get_next = FALSE;
@@ -554,6 +930,8 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 							writelog("\t\tCommand acknowledged\n");
 					}
 				}
+
+				free_tactrix_resps(resps);
 
 				if (need_exp)
 				{
@@ -569,8 +947,10 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 			}
 		}
 	}
+
 	return r;
 }
+
 
 /*
   Establish a connection with a PassThru device.
@@ -605,11 +985,10 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 		writelog("\n");
 	}
 
-	con->ctx = NULL;	// use default context
+	con->ctx = NULL; // use default context
 	int r = libusb_init(&con->ctx);
 	if (r != LIBUSB_SUCCESS)
 	{
-		// there was an error
 		if (write_log)
 		{
 			snprintf(log_msg, LM_LEN, "\tInit Error: %s\n", libusb_error_name(r));
@@ -663,17 +1042,17 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 		}
 	}
 
-	//find out if kernel driver is attached
+	// find out if kernel driver is attached
 	if (libusb_kernel_driver_active(con->dev_handle, 0) == 1)
 	{
 		if (write_log)
 			writelog("\tKernel Driver Active\n");
-		if (libusb_detach_kernel_driver(con->dev_handle, 0) == 0) //detach it
+		if (libusb_detach_kernel_driver(con->dev_handle, 0) == 0)
 			if (write_log)
 				writelog("\tKernel Driver Detached\n");
 	}
 
-	//claim interface
+	// claim interface
 	r = libusb_claim_interface(con->dev_handle, endpoint->intf_num);
 	if (r != LIBUSB_SUCCESS)
 	{
@@ -684,6 +1063,7 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 		libusb_exit(con->ctx);
 		return error_map(r);
 	}
+
 	if (write_log)
 	{
 		snprintf(log_msg, LM_LEN, "\tClaimed Interface %u\n", endpoint->intf_num);
@@ -691,9 +1071,9 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 	}
 
 	uint8_t data[MAX_LEN];
+
 	// init device
 	strcpy(data, "\r\n\r\nati\r\n");
-
 	// expect ari with FW version
 	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "ari ");
 	if (r == LIBUSB_SUCCESS)
@@ -705,6 +1085,7 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("\tInit acknowledged\nInterface Opened\n");
+
 	LAST_ERROR[0] = '\0';
 	return J2534_NOERROR;
 }
@@ -716,7 +1097,7 @@ int32_t PassThruClose(const unsigned long DeviceID)
 {
 	if (write_log)
 	{
-		snprintf(log_msg, LM_LEN, "Closing...\n\t|\n\tDeviceID:  %lu\n", DeviceID);
+		snprintf(log_msg, LM_LEN, "Closing...\n\t|\n\tDeviceID: %lu\n", DeviceID);
 		writelog(log_msg);
 	}
 
@@ -730,11 +1111,10 @@ int32_t PassThruClose(const unsigned long DeviceID)
 	{
 		uint8_t data[MAX_LEN];
 		strcpy(data, "atz\r\n");
-		int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
 		r = libusb_release_interface(con->dev_handle, endpoint->intf_num);
 		libusb_close(con->dev_handle);
 		libusb_exit(con->ctx);
-
 		if (write_log)
 		{
 			writelog("Closed\n");
@@ -843,10 +1223,15 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 		return J2534_ERR_INVALID_CHANNEL_ID;
 	}
 
-	int8_t channel = con->channel;
 	uint32_t timeout = Timeout;
-	unsigned long msg_cnt = *pNumMsgs;	// number of msgs to read into pMsg array
-	rx_buf_idx = 0;
+	unsigned long requested_cnt = *pNumMsgs;
+	unsigned long remaining_cnt = requested_cnt;
+	PASSTHRU_MSG *msgBuf = pMsg;
+	int r = LIBUSB_SUCCESS;
+	uint8_t data[PM_DATA_LEN];
+
+	//rx_buf_idx = 0;
+	*pNumMsgs = 0;
 
 	if (write_log)
 	{
@@ -854,384 +1239,113 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 			"ReadMsgs\n\t|\n"
 			"\tChannelID:\t%lu\n"
 			"\tpNumMsgs:\t%lu\n"
-			"\tTimeout:\t%u msec\n"
-			"\trxBufIndex:\t%lu\n",
-			ChannelID, msg_cnt, timeout, rx_buf_idx);
+			"\tTimeout:\t%u msec\n",
+	//	"\trxBufIndex:\t%lu\n",
+			ChannelID, requested_cnt, timeout); //, rx_buf_idx);
 		writelog(log_msg);
 	}
 
-	*pNumMsgs = 0;
-	PASSTHRU_MSG *msgBuf = pMsg;	// local copy for pointer arithmetic
-
-	// Any messages in the FIFO queue to send?
-	for (; msg_cnt; msg_cnt--)
+	/* First drain anything already queued by process_incoming(), including frames
+	 * that arrived while PassThruWriteMsgs()/usb_send_expect()
+	 */
+	while (remaining_cnt && read_queue_msg(msgBuf))
 	{
-		if (read_queue_msg(msgBuf))
-		{
-			(*pNumMsgs)++;	// count the dequeued message
-			msgBuf++;		// increment to next PT Msg
-		}
-		else
-			break;
+		(*pNumMsgs)++;
+		//rx_buf_idx++;
+		msgBuf++;
+		remaining_cnt--;
 	}
 
-	if (!msg_cnt)
+	/* If caller requested count has been satisfied, return success */
+	if (remaining_cnt == 0)
+    return J2534_NOERROR;
+
+	while (remaining_cnt)
 	{
+		int bytes_read = 0;
+		uint8_t *last = NULL;
+		uint16_t processed = 0;
+		TACTRIX_RESP **resps = NULL;
+		unsigned int i = 0;
+		unsigned long before = *pNumMsgs;
+
+		r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
+			data, PM_DATA_LEN, &bytes_read, timeout);
+
+		if (r != LIBUSB_SUCCESS)
+		{
+			if (write_log)
+			{
+				snprintf(log_msg, LM_LEN, "\tRead Error: %s\n", libusb_error_name(r));
+				writelog(log_msg);
+			}
+			snprintf(LAST_ERROR, LE_LEN, "USB data transfer error: %s", libusb_error_name(r));
+
+	    if (*pNumMsgs > 0)
+				return J2534_NOERROR;
+
+			return error_map(r);
+		}
+
 		if (write_log)
 		{
-			snprintf(log_msg, LM_LEN, "\tRX Buffers remaining:\t%lu\nEndReadMsg\n", msg_cnt);
+			snprintf(log_msg, LM_LEN,
+				"\t\t*** USB READ: bytes_read:%d, USB:%s\n\t\t",
+				bytes_read, libusb_error_name(r));
+			writelog(log_msg);
+			if (bytes_read > 0)
+				writelogmsg(data, 0, bytes_read);
+			else
+				writelog("bytes_read: 0");
+			writelog("\n");
+		}
+
+		if (bytes_read <= 0)
+			break;
+
+		resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
+		if (write_log)
+		{
+			snprintf(log_msg, LM_LEN,
+				"\tProcessed incoming USB bytes: %u/%d\n", processed, bytes_read);
 			writelog(log_msg);
 		}
-		return J2534_NOERROR;
-	}
 
-	int bytes_read = 0, r = LIBUSB_SUCCESS;
-	if (rx_buf_idx < msg_cnt)	// if pMsg array is not full, read from USB
-	{
-		uint8_t data[PM_DATA_LEN];
-		int dontexit = TRUE;
-		msgBuf->DataSize = 0;	// Initialize msg datasize
-
-		while (dontexit)
+		for (i = 0; resps && resps[i]; i++)
 		{
-			//dontexit--;
-			// Try to read USB
-			r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
-				data, PM_DATA_LEN, &bytes_read, timeout);
-
-			if (r != LIBUSB_SUCCESS)
-			{
-				if (write_log)
-				{
-					snprintf(log_msg, LM_LEN, "\tRead Error: %s\n", libusb_error_name(r));
-					writelog(log_msg);
-				}
-				snprintf(LAST_ERROR, LE_LEN, "USB data transfer error: %s", libusb_error_name(r));
-				return error_map(r);
-			}
-
-			uint32_t pos = 5;	// index within "data" array to start a copy from
-			uint32_t len = 3;	// index of the packet length for the current message in the "data" array
-			int bytes_processed = 0;	// the number of bytes processed in the "data" array
 			if (write_log)
 			{
 				snprintf(log_msg, LM_LEN,
-					"\t\t*** USB READ: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, USB:%s\n\t\t",
-					pos, len, bytes_processed, bytes_read, libusb_error_name(r));
+					"\tCommand response while reading: type=%d code=%u extra=%u\n",
+					resps[i]->type, resps[i]->code, resps[i]->extra);
 				writelog(log_msg);
-				writelogmsg(data, 0, bytes_read);
-				writelog("\n");
 			}
+		}
+		free_tactrix_resps(resps);
 
-			if (bytes_read > 0 && bytes_read <= PM_DATA_LEN)
-			{
-				if (write_log)
-				{
-					snprintf(log_msg, LM_LEN,
-						"\t\t=== %02X | %02X | %02X <> %02X | %02X ===\n",
-						(uint8_t)data[0], (uint8_t)data[1],
-						(uint8_t)data[2], (uint8_t)data[3],
-						(uint8_t)data[4]);
-					writelog(log_msg);
-				}
+		while (remaining_cnt && read_queue_msg(msgBuf))
+		{
+			(*pNumMsgs)++;
+			//rx_buf_idx++;
+			msgBuf++;
+			remaining_cnt--;
+		}
 
-				// Process an expected data packet
-				while (bytes_processed < bytes_read
-					&& data[bytes_processed + 0] == 0x61		// A
-					&& data[bytes_processed + 1] == 0x72		// R
-					&& (data[bytes_processed + 2] == channel
-						|| data[bytes_processed + 2] == 0x6F))	// O
-				{
-					// If third byte equals the channel #, then this is Message data
-					if (data[bytes_processed + 2] == channel)
-					{
-						uint8_t channel_id = data[bytes_processed + 2];
-						uint8_t packet_type = data[bytes_processed + 4];
-						int8_t *msg_type = "";
-						unsigned long dataSize = 0;
+		if (*pNumMsgs == before)
+			break;
+	}
 
-            /* Original code doesn't handle extended-ID type flag as openport
-             * seems to flag them, mask it out from type but use rx or tx flag
-             * to pass higher up. */
-            const uint8_t is_ext = (packet_type & 0x02);
-            packet_type &= ~0x02;
-
-						// Message Type check
-						// TxDone Msg 0x10
-						if (packet_type == TX_DONE)
-						{
-							msgBuf->Timestamp = parse_ts(data + pos);
-							if (channel_id == ISO15765)	// CAN message
-							{
-								datacopy(msgBuf, data, 4, pos, (data[len] - 1));
-								dataSize = msgBuf->DataSize + (data[len] - 5);
-								msgBuf->DataSize = dataSize;
-								msgBuf->ExtraDataIndex = 0;
-								msgBuf->RxStatus = 8;	// TX Done
-							}
-							msgBuf->ProtocolID = con->protocol_id;
-							msgBuf->TxFlags = 0;
-
-							bytes_processed = bytes_processed + data[len] + 4;
-							pos = bytes_processed + 5;
-							len = bytes_processed + 3;
-							if (write_log)
-							{
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- PROCESSED TX Done: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, ts:%08lX, msg_cnt:%lu\n",
-									pos, len, bytes_processed, bytes_read, msgBuf->Timestamp, rx_buf_idx + 1);
-								writelog(log_msg);
-							}
-							rx_buf_idx++;
-							if (rx_buf_idx < msg_cnt)
-							{
-								msgBuf++;
-								msgBuf->DataSize = 0;	// Initialize new msg datasize
-							}
-							dontexit = FALSE;
-						}
-
-						// Start of a TX LB Msg 0xA0 or Normal Msg 0x80 Indication
-						else if (packet_type == TX_LB_START_IND || packet_type == NORM_MSG_START_IND)
-						{
-							msgBuf->Timestamp = parse_ts(data + pos);
-							if (channel_id == CAN || channel_id == ISO15765)	// CAN message
-							{
-								datacopy(msgBuf, data, 4, pos, (data[len] - 1));
-								dataSize = msgBuf->DataSize + (data[len] - 5);
-								msgBuf->DataSize = dataSize;
-								msgBuf->ExtraDataIndex = 0;
-								msgBuf->RxStatus = 2;	// Msg start indication
-							}
-							if (channel_id == ISO9141 || channel_id == ISO14230)	// K-line message
-							{
-								msgBuf->DataSize = 0;
-								msgBuf->ExtraDataIndex = 0;
-								msgBuf->RxStatus = 2;	// Msg start indication
-							}
-							msgBuf->ProtocolID = con->protocol_id;
-							msgBuf->TxFlags = 0;
-
-							bytes_processed = bytes_processed + data[len] + 4;
-							pos = bytes_processed + 5;
-							len = bytes_processed + 3;
-							if (write_log)
-							{
-								if (packet_type == TX_LB_START_IND)
-									msg_type = "TX LB";
-								if (packet_type == NORM_MSG_START_IND)
-									msg_type = "RX";
-
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- PROCESSED %s Msg INDICATION: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, ts:%08lX, msg_cnt:%lu\n",
-									msg_type, pos, len, bytes_processed, bytes_read, msgBuf->Timestamp, rx_buf_idx+1);
-								writelog(log_msg);
-							}
-							rx_buf_idx++;
-							if (rx_buf_idx < msg_cnt)
-							{
-								msgBuf++;
-								msgBuf->DataSize = 0;	// Initialize new msg datasize
-							}
-							dontexit = FALSE;
-						}
-
-						// TX LB 0x20 or Normal 0x00 Message
-						else if (packet_type == TX_LB_MSG || packet_type == NORM_MSG)
-						{
-							msgBuf->RxStatus = 0;		// normal msg status
-							if (packet_type == TX_LB_MSG)
-								msgBuf->RxStatus = 1;	// TX Loopback msg status
-
-              if (is_ext)
-                msgBuf->RxStatus |= 0x00000100UL; // Extended ID flag
-
-							if (channel_id == CAN || channel_id == ISO15765)	// CAN message
-							{
-								msgBuf->Timestamp = parse_ts(data + pos);
-								datacopy(msgBuf, data, 4, pos, (data[len] - 1));
-								dataSize = msgBuf->DataSize + (data[len] - 5);
-								msgBuf->DataSize = dataSize;
-								msgBuf->ExtraDataIndex = dataSize;
-							}
-							if (channel_id == ISO9141 || channel_id == ISO14230)	// K-line message
-							{
-								datacopy(msgBuf, data, 0, pos, (data[len] - 1));
-								dataSize = msgBuf->DataSize + (data[len] - 1);
-								msgBuf->DataSize = dataSize;
-								msgBuf->ExtraDataIndex = dataSize;
-							}
-							msgBuf->ProtocolID = con->protocol_id;
-							msgBuf->TxFlags = is_ext ? 0x00000100UL : 0UL;
-							bytes_processed = bytes_processed + data[len] + 4;
-							pos = bytes_processed + 5;
-							len = bytes_processed + 3;
-							if (write_log)
-							{
-								if (packet_type == TX_LB_MSG)
-									msg_type = "LB";
-								if (packet_type == NORM_MSG)
-									msg_type = "RX";
-
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- READ %s Msg: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, DataSize:%lu, msg_cnt:%lu\n",
-									msg_type, pos, len, bytes_processed, bytes_read, dataSize, rx_buf_idx+1);
-								writelog(log_msg);
-							}
-							if (channel_id == CAN)	// CAN message
-							{
-								rx_buf_idx++;
-								if (rx_buf_idx < msg_cnt)
-								{
-									msgBuf++;
-									msgBuf->DataSize = 0;	// Initialize new msg datasize
-								}
-								dontexit = FALSE;
-							}
-							else
-								dontexit = TRUE;	// Read next message to get End indication and timestamp
-						}
-
-						// End of RX 0x40, ExtAddr RX 0x44 or LB 0x60 Msg End Indication
-						else if (packet_type == RX_MSG_END_IND || packet_type == EXT_ADDR_MSG_END_IND || packet_type == LB_MSG_END_IND)
-						{
-							if (write_log)
-							{
-								if (packet_type == RX_MSG_END_IND)
-									msg_type = "RX";
-								if (packet_type == EXT_ADDR_MSG_END_IND)
-									msg_type = "Ext Addr RX";
-								if (packet_type == LB_MSG_END_IND)
-									msg_type = "LB";
-
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- %s Msg END INDICATION: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d\n",
-									msg_type, pos, len, bytes_processed, bytes_read);
-								writelog(log_msg);
-							}
-							msgBuf->Timestamp = parse_ts(data + pos);
-							if (channel_id == CAN || channel_id == ISO15765)	// CAN message
-							{
-								datacopy(msgBuf, data, 4, pos, (data[len] - 1));
-								dataSize = msgBuf->DataSize + (data[len] - 5);
-								msgBuf->DataSize = dataSize;
-								msgBuf->ExtraDataIndex = dataSize;
-								msgBuf->RxStatus = 0;	// RX Indication
-							}
-							bytes_processed = bytes_processed + data[len] + 4;
-							pos = bytes_processed + 5;
-							len = bytes_processed + 3;
-							if (write_log)
-							{
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- PROCESSED %s END INDICATION: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, ts:%08lX, msg_cnt:%lu\n",
-									msg_type, pos, len, bytes_processed, bytes_read, msgBuf->Timestamp, rx_buf_idx+1);
-								writelog(log_msg);
-							}
-							rx_buf_idx++;
-							if (rx_buf_idx < msg_cnt)
-							{
-								msgBuf++;
-								msgBuf->DataSize = 0;	// Initialize new msg datasize
-							}
-							dontexit = FALSE;
-						}
-						else
-						{
-							if (write_log)
-							{
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- Unprocessed data length (data[len] = %02X)\n\t\t\t  ",
-									data[len]);
-								writelog(log_msg);
-								writelogmsg(data, bytes_processed + 5, bytes_read - bytes_processed);
-								writelog("\n");
-							}
-							bytes_processed = bytes_processed + data[len] + 4;
-							pos = bytes_processed + 5;
-							len = bytes_processed + 3;
-							if (write_log)
-							{
-								snprintf(log_msg, LM_LEN,
-									"\t\t\t-- DEFAULT: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, msg_cnt:%lu\n",
-									pos, len, bytes_processed, bytes_read, rx_buf_idx);
-								writelog(log_msg);
-							}
-						} // End of message type check
-					}	// End of the AR channel# packet
-
-					// If third byte equals 'O', then this is Acknowledgement data
-					if (data[bytes_processed + 2] == 0x6F)	// O
-					{
-						bytes_processed = bytes_processed + 5;
-						pos = bytes_processed + 5;
-						len = bytes_processed + 3;
-						if (write_log)
-						{
-							snprintf(log_msg, LM_LEN,
-								"\t\t\t-- ARO Msg: pos:%u, len:%u, bytes_processed:%d, bytes_read:%d, msg_cnt:%lu\n",
-								pos, len, bytes_processed, bytes_read, rx_buf_idx);
-							writelog(log_msg);
-						}
-					}
-
-					// Check if we have read msg_cnt messages,
-					// if so, pMsg array is full, try to queue the message
-					if (bytes_processed < bytes_read && rx_buf_idx >= msg_cnt)
-					{
-						if (write_log)
-						{
-							snprintf(log_msg, LM_LEN, "\tRead message array full, %d bytes remaining\n",
-								bytes_read - bytes_processed);
-							writelog(log_msg);
-						}
-
-						// Try to queue the remaining bytes into new PT messages
-						msgBuf = (PASSTHRU_MSG*)malloc(sizeof(PASSTHRU_MSG));
-						if (msgBuf)
-						{
-							msgBuf->DataSize = 0;	// Initialize new msg datasize
-							if (write_log)
-								writelog("\tMore data, let's queue it\n");
-							if (queue_msg(msgBuf))
-								rx_buf_idx--;	// message queued so don't count it
-							else
-							{
-								// couldn't allocate memory in queue, skip remaining bytes and free msgBuf
-								bytes_processed = bytes_read;
-								dontexit = FALSE;
-								free(msgBuf);
-							}
-						}
-						else
-						{
-							// couldn't allocate memory, skip remaining bytes
-							bytes_processed = bytes_read;
-							dontexit = FALSE;
-						}
-					}	// End of data packet type processing
-				}	// End of bytes to process
-			}	// End of bytes read
-		}	// End of dontexit
-	}	// End of read msg_cnt messages
-
-	// add dequeued msg count to USB read message count
-	*pNumMsgs += rx_buf_idx;
 	if (write_log)
 	{
 		uint32_t i = 0;
 		for (; i < *pNumMsgs; i++)
-		{
 			writelogpassthrumsg(pMsg + i);
-		}
+
 		snprintf(log_msg, LM_LEN, "\tRX Buffers remaining:\t%lu\nEndReadMsg\n",
-			msg_cnt - rx_buf_idx);
+			remaining_cnt);
 		writelog(log_msg);
 	}
-	if (rx_buf_idx > msg_cnt)
-	{
-		return J2534_ERR_BUFFER_OVERFLOW;
-	}
+
 	return J2534_NOERROR;
 }
 
@@ -1272,7 +1386,7 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 			while (j < msg_data_size)
 				data[strln++] = pMsg[i].Data[j++];
 
-			r = usb_send_expect(data, strln, PM_DATA_LEN, 0, NULL);
+			r = usb_send_expect(data, strln, PM_DATA_LEN, 2000, NULL);
 		}
 		else
 		{
