@@ -18,6 +18,7 @@
 #define MIN_READ_TIMEOUT_MS 1UL
 #define DEFAULT_BITRATE 500000UL
 #define READ_TIMEOUT_MS 200UL
+#define MAX_TX_MSGS 10UL
 
 /* Protocol IDs are not defined in this j2534.h, so keep them local. */
 #define J2534_PROTO_J1850VPW     1UL
@@ -285,21 +286,27 @@ static int parse_can_tx_spec(const char *spec,
   return 1;
 }
 
-static int32_t send_can_frame(unsigned long channel_id, const PASSTHRU_MSG *msg)
+static int32_t send_can_frames(unsigned long channel_id,
+                                  const PASSTHRU_MSG *msgs,
+                                  unsigned long msg_count)
 {
-  PASSTHRU_MSG tx;
-  unsigned long num_msgs = 1;
+  PASSTHRU_MSG tx[MAX_TX_MSGS];
+  unsigned long num_msgs = msg_count;
   int32_t st;
 
-  if (msg == NULL) {
+  if (msgs == NULL) {
     return J2534_ERR_NULL_PARAMETER;
   }
 
-  memset(&tx, 0, sizeof(tx));
-  memcpy(&tx, msg, sizeof(tx));
+  if (msg_count == 0UL || msg_count > MAX_TX_MSGS) {
+    return J2534_ERR_INVALID_MSG;
+  }
 
-  st = PassThruWriteMsgs(channel_id, &tx, &num_msgs, 1000UL);
-  if (st == J2534_NOERROR && num_msgs != 1UL) {
+  memset(tx, 0, sizeof(tx));
+  memcpy(tx, msgs, sizeof(PASSTHRU_MSG) * msg_count);
+
+  st = PassThruWriteMsgs(channel_id, tx, &num_msgs, 1000UL);
+  if (st == J2534_NOERROR && num_msgs != msg_count) {
     return J2534_ERR_FAILED;
   }
 
@@ -502,7 +509,7 @@ static int bitrate_is_sensible(unsigned long bitrate)
 static void usage(const char *argv0)
 {
   printf("Usage: %s [options] [device_name|-] [std|ext|both]\n", argv0);
-  printf("       %s [options] -s \"[e]CANID#LEN[ aa bb cc ...]\" [device_name|-]\n", argv0);
+  printf("       %s [options] -s \"[e]CANID#LEN[ aa bb cc ...]\" [-s frame ...] [device_name|-]\n", argv0);
   printf("\n");
   printf("Options:\n");
   printf("  -h, --help                 Show this help and exit\n");
@@ -510,7 +517,7 @@ static void usage(const char *argv0)
   printf("                             Allowed: 10000, 20000, 33333, 50000, 83333,\n");
   printf("                                      100000, 125000, 250000, 500000,\n");
   printf("                                      800000, 1000000\n");
-  printf("  -s, --send <frame>         Send CAN frame\n");
+  printf("  -s, --send <frame>         Send CAN frame. May be repeated up to %lu times.\n", MAX_TX_MSGS);
   printf("  -r, --repeat <ms>          With -s, keep sending every N milliseconds\n");
   printf("  -l, --listen               With -s, also receive/print RX frames\n");
   printf("                             Frame format: [e]CANID#LEN[ data...]\n");
@@ -533,6 +540,7 @@ static void usage(const char *argv0)
   printf("  %s -s \"123#3 01 AB FF\" tactrix_0\n", argv0);
   printf("  %s -s \"e18DAF110#8 02 10 03 00 00 00 00 00\" -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -r 1000 -\n", argv0);
+  printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -\n", argv0);
 }
 
 int main(int argc, char **argv)
@@ -545,16 +553,23 @@ int main(int argc, char **argv)
   //unsigned long fid_ext = 0;
   const void *device_name = NULL;
   const char *mode = "both";
-  const char *send_spec = NULL;
+  const char *send_specs[MAX_TX_MSGS];
+  unsigned long send_spec_count = 0UL;
   int listen_while_sending = 0;
   unsigned long repeat_ms = 0UL;
   unsigned long connect_flags = 0UL;
   unsigned long bitrate = DEFAULT_BITRATE;
-  PASSTHRU_MSG txmsg;
+  PASSTHRU_MSG txmsgs[MAX_TX_MSGS];
   int exit_code = 0;
-  int tx_is_ext = 0;
-  unsigned long tx_can_id = 0UL;
-  unsigned long tx_payload_len = 0UL;
+  int tx_is_ext[MAX_TX_MSGS];
+  unsigned long tx_can_id[MAX_TX_MSGS];
+  unsigned long tx_payload_len[MAX_TX_MSGS];
+
+  memset(send_specs, 0, sizeof(send_specs));
+  memset(txmsgs, 0, sizeof(txmsgs));
+  memset(tx_is_ext, 0, sizeof(tx_is_ext));
+  memset(tx_can_id, 0, sizeof(tx_can_id));
+  memset(tx_payload_len, 0, sizeof(tx_payload_len));
 
   /* Parse options */
   int argi = 1;
@@ -600,7 +615,12 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
       }
-      send_spec = argv[argi + 1];
+      if (send_spec_count >= MAX_TX_MSGS) {
+        printf("Too many --send/-s frames. Max is %lu\n", MAX_TX_MSGS);
+        usage(argv[0]);
+        return 2;
+      }
+      send_specs[send_spec_count++] = argv[argi + 1];
       argi += 2;
       continue;
     }
@@ -664,13 +684,13 @@ int main(int argc, char **argv)
     return 2;
   }
 
-  if (repeat_ms != 0UL && send_spec == NULL) {
+  if (repeat_ms != 0UL && send_spec_count == 0UL) {
     printf("--repeat/-r may only be used together with --send/-s\n");
     usage(argv[0]);
     return 2;
   }
 
-  if (listen_while_sending && send_spec == NULL) {
+  if (listen_while_sending && send_spec_count == 0UL) {
     printf("--listen/-l may only be used together with --send/-s\n");
     usage(argv[0]);
     return 2;
@@ -688,23 +708,40 @@ int main(int argc, char **argv)
     return 2;
   }
 
-  if (send_spec != NULL) {
-    if (!parse_can_tx_spec(send_spec, &txmsg, &tx_is_ext, &tx_can_id, &tx_payload_len)) {
-      printf("Invalid CAN frame for --send: %s\n", send_spec);
-      usage(argv[0]);
-      return 2;
-    }
+  if (send_spec_count != 0UL) {
+    int have_ext = 0;
+    int have_std = 0;
 
-    if (!listen_while_sending) {
-      connect_flags = tx_is_ext ? J2534_CAN_29BIT_ID : 0UL;
-    } else {
-      if (strcmp(mode, "std") == 0 && tx_is_ext) {
-        printf("Cannot send an extended CAN frame while receive mode is 'std'\n");
+    for (unsigned long si = 0; si < send_spec_count; ++si) {
+      if (!parse_can_tx_spec(send_specs[si], &txmsgs[si], &tx_is_ext[si],
+                             &tx_can_id[si], &tx_payload_len[si])) {
+        printf("Invalid CAN frame for --send: %s", send_specs[si]);
         usage(argv[0]);
         return 2;
       }
-      if (strcmp(mode, "ext") == 0 && !tx_is_ext) {
-        printf("Cannot send a standard CAN frame while receive mode is 'ext'\n");
+
+      if (tx_is_ext[si])
+        have_ext = 1;
+      else
+        have_std = 1;
+    }
+
+    if (!listen_while_sending) {
+      if (have_ext && have_std) {
+        connect_flags = J2534_CAN_29BIT_ID | J2534_CAN_ID_BOTH;
+      } else if (have_ext) {
+        connect_flags = J2534_CAN_29BIT_ID;
+      } else {
+        connect_flags = 0UL;
+      }
+    } else {
+      if (strcmp(mode, "std") == 0 && have_ext) {
+        printf("Cannot send an extended CAN frame while receive mode is 'std'");
+        usage(argv[0]);
+        return 2;
+      }
+      if (strcmp(mode, "ext") == 0 && have_std) {
+        printf("Cannot send a standard CAN frame while receive mode is 'ext'");
         usage(argv[0]);
         return 2;
       }
@@ -740,8 +777,8 @@ int main(int argc, char **argv)
 
   printf("Connecting raw CAN at %lu bps (flags=0x%08lx%s%s)...\n",
          bitrate, connect_flags,
-         send_spec ? ", send=" : ", mode=",
-         send_spec ? send_spec : mode);
+         send_spec_count ? ", send-count=" : ", mode=",
+         send_spec_count ? "multiple" : mode);
   status = PassThruConnect(device_id,
                            J2534_PROTO_CAN,
                            connect_flags,
@@ -796,18 +833,24 @@ int main(int argc, char **argv)
     }
   }
 
-  if (send_spec != NULL) {
+  if (send_spec_count != 0UL) {
     unsigned long send_count = 0UL;
     int listening_active = 0;
     unsigned long long next_send_ms = 0ULL;
 
-    printf("Sending %s CAN frame: id=0x%0*lX dlc=%lu",
-           tx_is_ext ? "EXT" : "STD",
-           tx_is_ext ? 8 : 3,
-           tx_can_id,
-           tx_payload_len);
-    for (unsigned long i = 0; i < tx_payload_len; ++i) {
-      printf(" %02X", txmsg.Data[4UL + i]);
+    printf("Prepared %lu CAN frame%s for one PassThruWriteMsgs call:\n",
+           send_spec_count, send_spec_count == 1UL ? "" : "s");
+    for (unsigned long si = 0; si < send_spec_count; ++si) {
+      printf("  TX[%lu]: %s id=0x%0*lX dlc=%lu",
+             si,
+             tx_is_ext[si] ? "EXT" : "STD",
+             tx_is_ext[si] ? 8 : 3,
+             tx_can_id[si],
+             tx_payload_len[si]);
+      for (unsigned long bi = 0; bi < tx_payload_len[si]; ++bi) {
+        printf(" %02X", txmsgs[si].Data[4UL + bi]);
+      }
+      printf("\n");
     }
     printf("\n");
 
@@ -834,14 +877,14 @@ int main(int argc, char **argv)
         unsigned long long now_ms = monotonic_time_ms();
 
         if (now_ms >= next_send_ms) {
-          status = send_can_frame(channel_id, &txmsg);
+          status = send_can_frames(channel_id, txmsgs, send_spec_count);
           if (status != J2534_NOERROR) {
             printf("PassThruWriteMsgs failed: %d (%s)\n", status, j2534_err_str(status));
             print_last_error_if_any();
             exit_code = 1;
             goto cleanup;
           }
-          send_count++;
+          send_count += send_spec_count;
           next_send_ms = now_ms + (unsigned long long)repeat_ms;
           continue;
         }
@@ -873,15 +916,16 @@ int main(int argc, char **argv)
       }
       printf("Stopped after %lu sends.\n", send_count);
     } else {
-      status = send_can_frame(channel_id, &txmsg);
+      status = send_can_frames(channel_id, txmsgs, send_spec_count);
       if (status != J2534_NOERROR) {
         printf("PassThruWriteMsgs failed: %d (%s)\n", status, j2534_err_str(status));
         print_last_error_if_any();
         exit_code = 1;
         goto cleanup;
       }
-      send_count++;
-      printf("Send OK.\n");
+      send_count += send_spec_count;
+      printf("Send OK: requested %lu message%s in one PassThruWriteMsgs call.\n",
+             send_spec_count, send_spec_count == 1UL ? "" : "s");
 
       while (listen_while_sending && !g_stop) {
         PASSTHRU_MSG msgs[8];
@@ -900,6 +944,7 @@ int main(int argc, char **argv)
           goto cleanup;
         }
         for (unsigned long i = 0; i < num_msgs; ++i) {
+          printf("RX: ");
           print_can_frame(&msgs[i]);
         }
       }
@@ -963,7 +1008,7 @@ cleanup:
 
     memset(msgs, 0, sizeof(msgs));
 
-    status = PassThruReadMsgs(channel_id, msgs, &num_msgs, 200UL);
+    status = PassThruReadMsgs(channel_id, msgs, &num_msgs, READ_TIMEOUT_MS);
 
     if (status == J2534_ERR_TIMEOUT) {
       continue;
