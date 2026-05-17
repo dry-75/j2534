@@ -33,6 +33,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdbool.h>
+#include <ctype.h>
 
 #ifdef _MSC_VER
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) { return TRUE; }
@@ -43,7 +45,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #define GET_LIBUSB_VERSION
 #endif
 
-#define MAX_LEN	80	// Maximum length of small data message
+#define MAX_LEN	80+80	// Maximum length of small data message
 #define LE_LEN	80	// Maximum length of an error message string
 #define LM_LEN 256	// Maximum length of writelog() message
 
@@ -126,11 +128,55 @@ static void writeloghex(const int8_t num)
 	fprintf(logfile, "%02X ", (uint8_t)num);
 }
 
-static void writelogmsg(const uint8_t *data, const unsigned long start, const unsigned long len)
+static void write_ascii_preview_token(uint8_t c)
 {
-	unsigned long i = start;
-	for (; i < len; i++)
-		fprintf(logfile, "%02X ", (uint8_t)data[i]);
+	switch (c) {
+	case '\r':
+		fprintf(logfile, "\\r");
+		break;
+	case '\n':
+		fprintf(logfile, "\\n");
+		break;
+	case '\t':
+		fprintf(logfile, "\\t");
+		break;
+	default:
+		if (isprint(c))
+			fprintf(logfile, "%c", c);
+		else
+			fprintf(logfile, "?");
+		break;
+	}
+}
+
+static void writelogmsg(const uint8_t *data,
+                        const unsigned long start,
+                        const unsigned long len,
+                        bool show_ascii,
+                        unsigned long ascii_n)
+{
+	unsigned long i;
+
+	if (show_ascii) {
+		unsigned long available = len - start;
+		unsigned long n = ascii_n;
+
+		if (n > available)
+			n = available;
+
+		fprintf(logfile, "[");
+
+		for (i = 0; i < n; i++)
+			write_ascii_preview_token(data[start + i]);
+
+		if (available > n)
+			fprintf(logfile, " ...");
+
+		fprintf(logfile, "]  ");
+	}
+
+	for (i = start; i < len; i++)
+		fprintf(logfile, "%02X ", data[i]);
 }
 
 static void writelogpassthrumsg(const PASSTHRU_MSG *msg)
@@ -146,7 +192,7 @@ static void writelogpassthrumsg(const PASSTHRU_MSG *msg)
 		"\t\tData:\n\t\t\t",
 		msg, msg->ProtocolID, msg->RxStatus, msg->TxFlags, msg->Timestamp,
 		msg->Timestamp, msg->DataSize, msg->ExtraDataIndex);
-	writelogmsg(msg->Data, 0, msg->DataSize);
+	writelogmsg(msg->Data, 0, msg->DataSize, false, 0);
 	fprintf(logfile, "\n");
 }
 
@@ -617,7 +663,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 				channel_id, packet_type_raw, packet_type, pkt_len);
 			writelog(log_msg);
 			writelog("\t\t");
-			writelogmsg(p, 0, *frame_len);
+			writelogmsg(p, 0, *frame_len, true, 6);
 			writelog("\n");
 		}
 		free(msgBuf);
@@ -690,16 +736,66 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			continue;
 		}
 
-		if (p[2] == 0x6F) /* 'o': aro\r\n */
+		if (p[2] == 0x6F) /* 'o': aro\r\n or aro <decimal>\r\n */
 		{
+			uint16_t i = 3;
+			uint32_t extra = 0;
+
 			if (remaining < 5)
 				break;
 
-			if (p[3] == 0x0D && p[4] == 0x0A)
+			/*
+			 * Accept:
+			 *   aro\r\n
+			 *   aro <decimal>\r\n
+			 */
+			if (p[i] == 0x20) /* space */
 			{
-				if (!add_tactrix_resp(resps, &resp_count, TACTRIX_RESP_OK, 0, 0))
+				char numbuf[16];
+				uint16_t n = 0;
+				unsigned long extra_num = 0;
+
+				i++; /* skip space */
+
+				while (i < remaining && p[i] != 0x0D &&
+					n < (sizeof(numbuf) - 1))
+				{
+					numbuf[n++] = (char)p[i++];
+				}
+
+				if (n == 0)
 					break;
-				bytes_processed += 5;
+
+				numbuf[n] = '\0';
+
+				if (i + 1 >= remaining)
+					break;
+
+				if (p[i] != 0x0D || p[i + 1] != 0x0A)
+					break;
+
+				errno = 0;
+				extra_num = strtoul(numbuf, NULL, 10);
+				if (!is_valid(extra_num))
+					break;
+
+				extra = (uint32_t)extra_num;
+
+				if (!add_tactrix_resp(resps, &resp_count,
+					TACTRIX_RESP_OK, 0, extra))
+					break;
+
+				bytes_processed += i + 2;
+				continue;
+			}
+
+			if (p[i] == 0x0D && p[i + 1] == 0x0A)
+			{
+				if (!add_tactrix_resp(resps, &resp_count,
+					TACTRIX_RESP_OK, 0, 0))
+					break;
+
+				bytes_processed += i + 2;
 				continue;
 			}
 		}
@@ -816,20 +912,25 @@ static int pattern_search(const uint8_t *data, const int data_len, const uint8_t
   If expect is NULL then command is acknowledged by aro response.
 */
 static int usb_send_expect(uint8_t *data, const size_t len,
-	const int capacity, const uint32_t timeout, const uint8_t *expect)
+	const int capacity, const uint32_t timeout, const uint8_t *expect,
+	const unsigned int expected_aro_count, unsigned int *aro_seen_out)
 {
 	int bytes_written = 0, r = LIBUSB_SUCCESS;
+	unsigned int aro_seen = 0;
 
-	// send data only if there is more than 0 bytes to send
+	if (aro_seen_out)
+		*aro_seen_out = 0;
+
 	if (len > 0 && len <= (size_t)capacity)
 	{
 		r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_out,
 			data, (int)len, &bytes_written, timeout);
+
 		if (write_log)
 		{
 			writelog("\tUSB stream Sent:\n\t\t");
 			if (bytes_written > 0)
-				writelogmsg(data, 0, bytes_written);
+				writelogmsg(data, 0, bytes_written, true, 7);
 			else
 				writelog("bytes_written: 0, no USB stream Sent");
 			writelog("\n");
@@ -844,26 +945,20 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 			writelog(log_msg);
 		}
 		snprintf(LAST_ERROR, LE_LEN,
-			"USB data transfer error sending %d bytes: %s", (int)len, libusb_error_name(r));
+			"USB data transfer error sending %d bytes: %s",
+			(int)len, libusb_error_name(r));
 		return r;
 	}
 
-	if (timeout > 0) // expect a reply otherwise return without reading
+	if (timeout > 0)
 	{
-		int need_aro = TRUE;
-		int need_exp = FALSE;
-		int bytes_read = 0;
-		int get_next = TRUE;
-
-		// If expect value is passed then the check for ARO is not required
-		if (expect)
-		{
-			need_exp = TRUE;
-			need_aro = FALSE;
-		}
+		int need_aro = expected_aro_count > 0;
+		int need_exp = expect != NULL;
+		int get_next = need_aro || need_exp;
 
 		while (get_next)
 		{
+			int bytes_read = 0;
 			uint8_t *last = NULL;
 			uint16_t processed = 0;
 			TACTRIX_RESP **resps = NULL;
@@ -871,17 +966,21 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 
 			r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
 				data, capacity, &bytes_read, timeout);
-			if (bytes_read < capacity)
+
+			if (bytes_read >= 0 && bytes_read < capacity)
 				data[bytes_read] = '\0';
 
 			if (r != LIBUSB_SUCCESS)
 			{
 				if (write_log)
 				{
-					snprintf(log_msg, LM_LEN, "\tReceive Error: %s\n", libusb_error_name(r));
+					snprintf(log_msg, LM_LEN,
+						"\tReceive Error: %s\n", libusb_error_name(r));
 					writelog(log_msg);
 				}
-				snprintf(LAST_ERROR, LE_LEN, "USB data transfer error: %s", libusb_error_name(r));
+
+				snprintf(LAST_ERROR, LE_LEN,
+					"USB data transfer error: %s", libusb_error_name(r));
 				return r;
 			}
 
@@ -889,64 +988,88 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 			{
 				writelog("\tUSB stream Rcvd:\n\t\t");
 				if (bytes_read > 0)
-					writelogmsg(data, 0, bytes_read);
+					writelogmsg(data, 0, bytes_read, true, 7);
 				else
 					writelog("bytes_read: 0, USB stream Rcvd");
 				writelog("\n");
 			}
 
-			if (bytes_read > 0)
+			if (bytes_read <= 0)
+				continue;
+
+			resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
+
+			if (write_log)
 			{
-				resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
-				if (write_log)
-				{
-					snprintf(log_msg, LM_LEN,
-						"\tProcessed incoming USB bytes: %u/%d\n", processed, bytes_read);
-					writelog(log_msg);
-				}
+				snprintf(log_msg, LM_LEN,
+					"\tProcessed incoming USB bytes: %u/%d\n",
+					processed, bytes_read);
+				writelog(log_msg);
+			}
 
-				for (i = 0; resps && resps[i]; i++)
+			for (i = 0; resps && resps[i]; i++)
+			{
+				if (resps[i]->type == TACTRIX_RESP_ERR)
 				{
-					if (resps[i]->type == TACTRIX_RESP_ERR)
+					uint32_t errcode = resps[i]->code;
+
+					if (aro_seen_out)
+						*aro_seen_out = aro_seen;
+
+					snprintf(LAST_ERROR, LE_LEN,
+						"Error: J2534 device comms error: %u", errcode);
+
+					if (write_log)
 					{
-						uint32_t errcode = resps[i]->code;
-						snprintf(LAST_ERROR, LE_LEN,
-							"Error: J2534 device comms error: %u", errcode);
-						if (write_log)
-						{
-							snprintf(log_msg, LM_LEN,
-								"\tCommand error response: are %u\n", errcode);
-							writelog(log_msg);
-						}
-						free_tactrix_resps(resps);
-						return (int)errcode;
+						snprintf(log_msg, LM_LEN,
+							"\tCommand error response: are %u, aro_seen=%u/%u\n",
+							errcode, aro_seen, expected_aro_count);
+						writelog(log_msg);
 					}
 
-					if (need_aro && resps[i]->type == TACTRIX_RESP_OK)
+					free_tactrix_resps(resps);
+					return (int)errcode;
+				}
+
+				if (need_aro && resps[i]->type == TACTRIX_RESP_OK)
+				{
+					aro_seen++;
+
+					if (aro_seen_out)
+						*aro_seen_out = aro_seen;
+
+					if (write_log)
 					{
+						snprintf(log_msg, LM_LEN,
+							"\t\tCommand acknowledged %u/%u\n",
+							aro_seen, expected_aro_count);
+						writelog(log_msg);
+					}
+
+					if (aro_seen >= expected_aro_count)
 						need_aro = FALSE;
-						get_next = FALSE;
-						if (write_log)
-							writelog("\t\tCommand acknowledged\n");
-					}
-				}
-
-				free_tactrix_resps(resps);
-
-				if (need_exp)
-				{
-					int exp_pos = pattern_search(data, bytes_read, expect);
-					if (exp_pos >= 0)
-					{
-						need_exp = FALSE;
-						get_next = FALSE;
-						if (write_log)
-							writelog("\t\tAcknowledged by expect\n");
-					}
 				}
 			}
+
+			free_tactrix_resps(resps);
+
+			if (need_exp)
+			{
+				int exp_pos = pattern_search(data, bytes_read, expect);
+				if (exp_pos >= 0)
+				{
+					need_exp = FALSE;
+					if (write_log)
+						writelog("\t\tAcknowledged by expect\n");
+				}
+			}
+
+			get_next = need_aro || need_exp;
 		}
 	}
+
+	if (aro_seen_out)
+		*aro_seen_out = aro_seen;
 
 	return r;
 }
@@ -1075,13 +1198,17 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 	// init device
 	strcpy(data, "\r\n\r\nati\r\n");
 	// expect ari with FW version
-	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "ari ");
+	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "ari ", 0, NULL);
 	if (r == LIBUSB_SUCCESS)
 		memcpy(fw_version, data, 80);
+	else {
+		snprintf(LAST_ERROR, LE_LEN, "Init: Tactrix returned error: %d", r);
+		return r;
+	}
 
 	// open the device
 	strcpy(data, "ata\r\n");
-	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("\tInit acknowledged\nInterface Opened\n");
@@ -1111,7 +1238,7 @@ int32_t PassThruClose(const unsigned long DeviceID)
 	{
 		uint8_t data[MAX_LEN];
 		strcpy(data, "atz\r\n");
-		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 		r = libusb_release_interface(con->dev_handle, endpoint->intf_num);
 		libusb_close(con->dev_handle);
 		libusb_exit(con->ctx);
@@ -1168,7 +1295,7 @@ int32_t PassThruConnect(const unsigned long DeviceID, const unsigned long protoc
 	int r = J2534_NOERROR;
 	uint8_t data[MAX_LEN];
 	snprintf(data, MAX_LEN, "ato%lu %lu %lu 0\r\n", protocolID, flags, baud);
-	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 	*pChannelID = protocolID;
 	con->protocol_id = protocolID;
 	if (write_log && r == LIBUSB_SUCCESS)
@@ -1198,7 +1325,7 @@ int32_t PassThruDisconnect(const unsigned long ChannelID)
 
 	uint8_t data[MAX_LEN];
 	snprintf(data, MAX_LEN, "atc%lu\r\n", ChannelID);
-	int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+	int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("Disconnected\n");
@@ -1294,7 +1421,7 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 				bytes_read, libusb_error_name(r));
 			writelog(log_msg);
 			if (bytes_read > 0)
-				writelogmsg(data, 0, bytes_read);
+				writelogmsg(data, 0, bytes_read, true, 7);
 			else
 				writelog("bytes_read: 0");
 			writelog("\n");
@@ -1355,6 +1482,12 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMsg,
 	unsigned long *pNumMsgs, const unsigned long timeInterval)
 {
+	if (pMsg == NULL || pNumMsgs == NULL)
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Error: NULL parameter");
+		return J2534_ERR_NULL_PARAMETER;
+	}
+
 	if (write_log)
 	{
 		snprintf(log_msg, LM_LEN,
@@ -1364,44 +1497,139 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 			"\tTimeout:\t%lu msec\n",
 			ChannelID, *pNumMsgs, timeInterval);
 		writelog(log_msg);
-		writelogpassthrumsg(pMsg);
 	}
 
-	unsigned long msg_cnt = *pNumMsgs, i = 0, msg_data_size = 0;
-	int r = LIBUSB_SUCCESS;
+	const unsigned long msg_cnt = *pNumMsgs;
+
+	/* Pass timeout to the device: it will try for that long. Passing to device
+	 * seems was removed from later revision of J2534, tactrix/openport2 allows
+	 * to pass it or not. */
+	const unsigned long timeout_us = timeInterval * 1000UL;
+
+	unsigned long i = 0;
 	uint8_t data[PM_DATA_LEN];
-	size_t strln = 0;
+	size_t pos = 0;
+	int r = LIBUSB_SUCCESS;
+
 	*pNumMsgs = 0;
 
-	while (i < msg_cnt)
+	for (i = 0; i < msg_cnt; i++)
 	{
-		msg_data_size = pMsg[i].DataSize;
+		unsigned long msg_data_size = pMsg[i].DataSize;
+		char hdr[128];
+		int hdr_len;
 
-		if (msg_data_size > 0 && msg_data_size <= PM_DATA_LEN)
-		{
-			snprintf(data, PM_DATA_LEN, "att%lu %lu %lu\r\n", ChannelID, pMsg[i].DataSize, pMsg[i].TxFlags);
+		if (write_log)
+			writelogpassthrumsg(&pMsg[i]);
 
-			strln = strlen(data);
-			uint32_t j = 0;
-			while (j < msg_data_size)
-				data[strln++] = pMsg[i].Data[j++];
-
-			r = usb_send_expect(data, strln, PM_DATA_LEN, 2000, NULL);
-		}
-		else
+		if (msg_data_size == 0 || msg_data_size > PM_DATA_LEN)
 		{
 			if (write_log)
 			{
-				snprintf(log_msg, LM_LEN, "\tInvalid message size: %lu\n", msg_data_size);
+				snprintf(log_msg, LM_LEN,
+					"\tInvalid message size: %lu\n",
+					msg_data_size);
 				writelog(log_msg);
 			}
-			snprintf(LAST_ERROR, LE_LEN, "Invalid message size: %lu", msg_data_size);
+
+			snprintf(LAST_ERROR, LE_LEN,
+				"Invalid message size: %lu",
+				msg_data_size);
+
 			return J2534_ERR_INVALID_MSG;
 		}
-		*pNumMsgs = ++i;
+
+		/*
+		 * Tactrix observed format: Warning, not from any spec.
+		 *
+		 * Short version:
+		 *   att<channel/proto?> <DataSize> <TxFlags>\r\n
+		 *
+		 * Long version:
+		 *   att<channel/proto?> <DataSize> <TxFlags> <Timeout_us> <ProtocolID/Msg Handle?>\r\n
+		 *
+		 * Use long form only if timeout != 0.
+		 */
+		if (timeInterval != 0)
+		{
+			hdr_len = snprintf(hdr, sizeof(hdr),
+				"att%lu %lu %lu %lu %lu\r\n",
+				ChannelID,
+				msg_data_size,
+				pMsg[i].TxFlags,
+				timeout_us,
+				pMsg[i].ProtocolID);
+		}
+		else
+		{
+			hdr_len = snprintf(hdr, sizeof(hdr),
+				"att%lu %lu %lu\r\n",
+				ChannelID,
+				msg_data_size,
+				pMsg[i].TxFlags);
+		}
+
+		if (hdr_len < 0 || (size_t)hdr_len >= sizeof(hdr))
+		{
+			snprintf(LAST_ERROR, LE_LEN,
+				"Internal error formatting att command");
+
+			return J2534_ERR_FAILED;
+		}
+
+		if (pos + (size_t)hdr_len + msg_data_size > sizeof(data))
+		{
+			snprintf(LAST_ERROR, LE_LEN,
+				"Combined write too large: need %zu bytes, buffer is %zu",
+				pos + (size_t)hdr_len + msg_data_size,
+				sizeof(data));
+
+			if (write_log)
+			{
+				snprintf(log_msg, LM_LEN,
+					"\tCombined write too large at msg %lu: "
+					"pos=%zu hdr=%d data=%lu PM_DATA_LEN=%u\n",
+					i, pos, hdr_len, msg_data_size, PM_DATA_LEN);
+
+				writelog(log_msg);
+			}
+
+			return J2534_ERR_BUFFER_FULL;
+		}
+
+		memcpy(&data[pos], hdr, (size_t)hdr_len);
+		pos += (size_t)hdr_len;
+
+		memcpy(&data[pos], pMsg[i].Data, msg_data_size);
+		pos += msg_data_size;
 	}
+
+	if (pos > 0)
+	{
+		if (timeInterval == 0)
+		{
+			/* not waiting for reply back, any*/
+			r = usb_send_expect(data, pos, PM_DATA_LEN,
+				0, NULL, (unsigned int)msg_cnt, NULL);
+			if (r == LIBUSB_SUCCESS)
+				*pNumMsgs = msg_cnt;
+		}
+		else
+		{
+			unsigned int aro_seen = 0;
+
+			r = usb_send_expect(data, pos, PM_DATA_LEN,
+				timeInterval + 10, NULL, (unsigned int)msg_cnt, &aro_seen);
+
+			*pNumMsgs = aro_seen;
+			if (r == LIBUSB_SUCCESS && aro_seen == msg_cnt)
+				r = J2534_NOERROR;
+		}
+	}
+
 	if (write_log)
 		writelog("EndWriteMsgs\n");
+
 	return error_map(r);
 }
 
@@ -1505,7 +1733,7 @@ int32_t PassThruStartMsgFilter(const unsigned long ChannelID, const unsigned lon
 			data[i++] = pFlowControlMsg->Data[j++];
 	}
 
-	int r = usb_send_expect(data, i, MAX_LEN, 2000, "arf");
+	int r = usb_send_expect(data, i, MAX_LEN, 2000, "arf", 0, NULL);
 
 	int failed = FALSE;
 	int8_t *word = strtok(data, DELIMITERS);
@@ -1562,7 +1790,7 @@ int32_t PassThruStopMsgFilter(const unsigned long ChannelID, const unsigned long
 	{
 		uint8_t data[MAX_LEN];
 		snprintf(data, MAX_LEN, "atk%lu %lu\r\n", ChannelID, msgID);
-		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 	}
 	if (write_log)
 		writelog("EndStopMsgFilter\n");
@@ -1698,7 +1926,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 		{
 			cfgitem = &inputlist->ConfigPtr[i];
 			snprintf(data, MAX_LEN, "atg%lu %lu\r\n", ChannelID, cfgitem->Parameter);
-			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "arg");
+			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "arg", 0, NULL);
 
 			if (data[0] == 0x61		// a
 				&& data[1] == 0x72	// r
@@ -1774,7 +2002,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 					cfgitem->Parameter, cfgitem->Value);
 				writelog(log_msg);
 			}
-			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL);
+			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 		}
 	}
 	if (ioctlID == J2534_READ_VBATT)
@@ -1784,7 +2012,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 		uint32_t *vBatt = pOutput;
 		uint32_t pin = 16;
 		snprintf(data, MAX_LEN, "atr %u\r\n", pin);
-		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "arr ");
+		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "arr ", 0, NULL);
 
 		int8_t *word = strtok(data, DELIMITERS);
 		if (word == NULL)
@@ -1861,7 +2089,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 			for (i = 0; i < len; ++i)
 				data[strln++] = pMsg->Data[i];
 
-			r = usb_send_expect(data, strln, MAX_LEN, 2000, "ary");
+			r = usb_send_expect(data, strln, MAX_LEN, 2000, "ary", 0, NULL);
 			if (r != LIBUSB_SUCCESS)
 				goto EXIT_IOCTL;
 
