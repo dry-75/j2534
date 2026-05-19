@@ -45,9 +45,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 #define GET_LIBUSB_VERSION
 #endif
 
-#define MAX_LEN	80+80	// Maximum length of small data message
-#define LE_LEN	80	// Maximum length of an error message string
-#define LM_LEN 256	// Maximum length of writelog() message
+#define MAX_LEN	80+80	  // Maximum length of small data message
+#define LE_LEN	80	    // Maximum length of an error message string
+#define LM_LEN 256	    // Maximum length of writelog() message
+
+#define TACTRIX_MAX_CMD_RESP 32
+#define TACTRIX_EXT_ID_FLAG  0x00000100UL
 
 typedef struct _connection
 {
@@ -114,9 +117,6 @@ typedef struct _tactrix_resp {
 	uint32_t code;
 	uint32_t extra;
 } TACTRIX_RESP;
-
-#define TACTRIX_MAX_CMD_RESP 32
-#define TACTRIX_EXT_ID_FLAG 0x00000100UL
 
 static void writelog(const char *str)
 {
@@ -418,6 +418,11 @@ static int is_valid(const unsigned long value)
 */
 static int queue_msg(PASSTHRU_MSG *mBuf)
 {
+	if (!mBuf){
+		if (write_log) writelog("\tCannot queue NULL message\n");
+		return FALSE;
+	}
+
 	fifo_msg_t *new_msg = (fifo_msg_t*)malloc(sizeof(fifo_msg_t));
 	if (new_msg)
 	{
@@ -456,22 +461,26 @@ static int read_queue_msg(PASSTHRU_MSG *mBuf)
 		if (write_log)
 			writelog("\tMessage dequeued\n");
 
-		if (temp->pt_msg)
-		{
-			memcpy(mBuf, temp->pt_msg, sizeof(PASSTHRU_MSG));
-			free(temp->pt_msg);
+			if (temp->pt_msg && mBuf)
+			{
+					memcpy(mBuf, temp->pt_msg, sizeof(PASSTHRU_MSG));
+					free(temp->pt_msg);
+					free(temp);
+
+					if (write_log)
+							writelogpassthrumsg(mBuf);
+
+					return TRUE;
+			}
+
+			if (write_log)
+					writelog("\tPT msg or output buffer is NULL\n");
+
+			free(temp->pt_msg);   // safe even if NULL
 			free(temp);
-			if (write_log)
-				writelogpassthrumsg(mBuf);
-			return TRUE;
-		}
-		else
-			if (write_log)
-				writelog("\tPT msg is NULL\n");
 	}
 	return FALSE;
 }
-
 
 static void free_tactrix_resps(TACTRIX_RESP **resps)
 {
