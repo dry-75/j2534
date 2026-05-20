@@ -85,12 +85,13 @@ int8_t LAST_ERROR[LE_LEN];
 int littleEndian = TRUE;
 int write_log = FALSE;
 int8_t log_msg[LM_LEN];
-//unsigned long rx_buf_idx = 0;
 char fw_version[MAX_LEN];
 FILE *logfile;
 connection_t con[1];
 endpoint_t endpoint[1];
 fifo_msg_t *fifo_head = NULL;
+static unsigned long tactrix_req_id = 1;
+
 
 enum rx_msg_type {
 	NORM_MSG,
@@ -108,7 +109,7 @@ typedef enum _tactrix_resp_e {
 	TACTRIX_RESP_NONE = 0,
 	TACTRIX_RESP_OK,
 	TACTRIX_RESP_ERR,
-	TACTRIX_RESP_EXPECT,
+	TACTRIX_RESP_ARM,
 	TACTRIX_RESP_UNKNOWN
 } TACTRIX_RESP_E;
 
@@ -745,6 +746,66 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			continue;
 		}
 
+		if (p[2] == 0x6D) /* 'm': arm<channel> <msg_id> <request_id>\r\n */
+		{
+			char msgid_buf[16];
+			char reqid_buf[16];
+			uint16_t i = 3;
+			uint16_t n = 0;
+			unsigned long msg_id = 0;
+			unsigned long req_id = 0;
+
+			/* Need at least: arm5 1 4\r\n */
+			if (remaining < 10)
+				break;
+
+			if (p[i] != (uint8_t)con->channel)
+				break;
+
+			i++;
+			if (i >= remaining || p[i] != 0x20)
+				break;
+			i++;
+
+			while (i < remaining && p[i] != 0x20 && p[i] != 0x0D &&
+				n < (sizeof(msgid_buf) - 1))
+				msgid_buf[n++] = (char)p[i++];
+			msgid_buf[n] = '\0';
+
+			if (n == 0 || i >= remaining || p[i] != 0x20)
+				break;
+			i++;
+
+			n = 0;
+			while (i < remaining && p[i] != 0x0D &&
+				n < (sizeof(reqid_buf) - 1))
+				reqid_buf[n++] = (char)p[i++];
+			reqid_buf[n] = '\0';
+
+			if (n == 0 || i + 1 >= remaining)
+				break;
+
+			if (p[i] != 0x0D || p[i + 1] != 0x0A)
+				break;
+
+			errno = 0;
+			msg_id = strtoul(msgid_buf, NULL, 10);
+			if (!is_valid(msg_id))
+				break;
+
+			errno = 0;
+			req_id = strtoul(reqid_buf, NULL, 10);
+			if (!is_valid(req_id))
+				break;
+
+			if (!add_tactrix_resp(resps, &resp_count,
+				TACTRIX_RESP_ARM, (uint32_t)msg_id, (uint32_t)req_id))
+				break;
+
+			bytes_processed += i + 2;
+			continue;
+		}
+
 		if (p[2] == 0x6F) /* 'o': aro\r\n or aro <decimal>\r\n */
 		{
 			uint16_t i = 3;
@@ -1084,6 +1145,115 @@ static int usb_send_expect(uint8_t *data, const size_t len,
 }
 
 
+static int usb_send_expect_arm(uint8_t *data, const size_t len,
+	const int capacity, const uint32_t timeout,
+	const unsigned long request_id, unsigned long *msg_id_out)
+{
+	int bytes_written = 0, r = LIBUSB_SUCCESS;
+
+	if (msg_id_out)
+		*msg_id_out = 0;
+
+	if (len == 0 || len > (size_t)capacity)
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Invalid command length: %zu", len);
+		return J2534_ERR_FAILED;
+	}
+
+	r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_out,
+		data, (int)len, &bytes_written, timeout);
+
+	if (write_log)
+	{
+		writelog("\tUSB stream Sent:\n\t\t");
+		if (bytes_written > 0)
+			writelogmsg(data, 0, bytes_written, true, 7);
+		else
+			writelog("bytes_written: 0, no USB stream Sent");
+		writelog("\n");
+	}
+
+	if (r != LIBUSB_SUCCESS)
+	{
+		snprintf(LAST_ERROR, LE_LEN,
+			"USB data transfer error sending %d bytes: %s",
+			(int)len, libusb_error_name(r));
+		return r;
+	}
+
+	for (;;)
+	{
+		int bytes_read = 0;
+		uint8_t *last = NULL;
+		uint16_t processed = 0;
+		TACTRIX_RESP **resps = NULL;
+		unsigned int i = 0;
+
+		r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
+			data, capacity, &bytes_read, timeout);
+
+		if (bytes_read >= 0 && bytes_read < capacity)
+			data[bytes_read] = '\0';
+
+		if (r != LIBUSB_SUCCESS)
+		{
+			snprintf(LAST_ERROR, LE_LEN,
+				"USB data transfer error: %s", libusb_error_name(r));
+			return r;
+		}
+
+		if (write_log)
+		{
+			writelog("\tUSB stream Rcvd:\n\t\t");
+			if (bytes_read > 0)
+				writelogmsg(data, 0, bytes_read, true, 7);
+			else
+				writelog("bytes_read: 0, USB stream Rcvd");
+			writelog("\n");
+		}
+
+		if (bytes_read <= 0)
+			continue;
+
+		resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
+
+		if (write_log)
+		{
+			snprintf(log_msg, LM_LEN,
+				"\tProcessed incoming USB bytes: %u/%d\n",
+				processed, bytes_read);
+			writelog(log_msg);
+		}
+
+		for (i = 0; resps && resps[i]; i++)
+		{
+			if (resps[i]->type == TACTRIX_RESP_ERR)
+			{
+				uint32_t errcode = resps[i]->code;
+				snprintf(LAST_ERROR, LE_LEN,
+					"Error: J2534 device comms error: %u", errcode);
+				free_tactrix_resps(resps);
+				return (int)errcode;
+			}
+
+			if (resps[i]->type == TACTRIX_RESP_ARM)
+			{
+				if (resps[i]->extra != (uint32_t)request_id)
+					continue;
+
+				if (msg_id_out)
+					*msg_id_out = resps[i]->code;
+
+				free_tactrix_resps(resps);
+				return LIBUSB_SUCCESS;
+			}
+		}
+
+		free_tactrix_resps(resps);
+	}
+}
+
+
 /*
   Establish a connection with a PassThru device.
  */
@@ -1366,7 +1536,6 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 	int r = LIBUSB_SUCCESS;
 	uint8_t data[PM_DATA_LEN];
 
-	//rx_buf_idx = 0;
 	*pNumMsgs = 0;
 
 	if (write_log)
@@ -1376,8 +1545,7 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 			"\tChannelID:\t%lu\n"
 			"\tpNumMsgs:\t%lu\n"
 			"\tTimeout:\t%u msec\n",
-	//	"\trxBufIndex:\t%lu\n",
-			ChannelID, requested_cnt, timeout); //, rx_buf_idx);
+			ChannelID, requested_cnt, timeout);
 		writelog(log_msg);
 	}
 
@@ -1387,7 +1555,6 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 	while (remaining_cnt && read_queue_msg(msgBuf))
 	{
 		(*pNumMsgs)++;
-		//rx_buf_idx++;
 		msgBuf++;
 		remaining_cnt--;
 	}
@@ -1462,7 +1629,6 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 		while (remaining_cnt && read_queue_msg(msgBuf))
 		{
 			(*pNumMsgs)++;
-			//rx_buf_idx++;
 			msgBuf++;
 			remaining_cnt--;
 		}
@@ -1646,11 +1812,99 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
   Start sending a message at a specified time interval on a protocol channel.
  */
 int32_t PassThruStartPeriodicMsg(const unsigned long ChannelID, const PASSTHRU_MSG *pMsg,
-	const unsigned long *pMsgID, const unsigned long timeInterval)
+	unsigned long *pMsgID, const unsigned long timeInterval)
 {
+	uint8_t data[PM_DATA_LEN];
+	char hdr[128];
+	int hdr_len;
+	size_t pos = 0;
+	int r;
+	unsigned long request_id;
+	unsigned long msg_id = 0;
+	unsigned long msg_data_size;
+	unsigned long interval_us;
+
+	if (pMsg == NULL || pMsgID == NULL)
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Error: NULL parameter");
+		return J2534_ERR_NULL_PARAMETER;
+	}
+
+	if (ChannelID != strtoul(&con->channel, NULL, 10))
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+		return J2534_ERR_INVALID_CHANNEL_ID;
+	}
+
+	msg_data_size = pMsg->DataSize;
+	if (msg_data_size == 0 || msg_data_size > PM_DATA_LEN)
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Invalid message size: %lu", msg_data_size);
+		return J2534_ERR_INVALID_MSG;
+	}
+
+	/* J2534 TimeInterval is milliseconds. Tactrix atm uses microseconds. */
+	interval_us = timeInterval * 1000UL;
+
+	request_id = tactrix_req_id++;
+	if (tactrix_req_id == 0)
+		tactrix_req_id = 1;
+
 	if (write_log)
-		writelog("StartPeriodic, not supported\n");
-	return J2534_ERR_NOT_SUPPORTED;
+	{
+		snprintf(log_msg, LM_LEN,
+			"StartPeriodicMsg\n\t|\n"
+			"\tChannelID:\t%lu\n"
+			"\tTimeInterval:\t%lu msec (%lu usec)\n"
+			"\tRequestID:\t%lu\n",
+			ChannelID, timeInterval, interval_us, request_id);
+		writelog(log_msg);
+		writelogpassthrumsg(pMsg);
+	}
+
+	/*
+	 * Observed Tactrix/OpenPort 2.0 command:
+	 *   atm<channel> <interval_us> <TxFlags> 0 <DataSize> <request_id>\r\n
+	 * followed by raw PASSTHRU_MSG data.
+	 * Example:
+	 *   atm5 1000000 0 0 8 4\r\n + CAN_ID/DATA bytes
+	 * Response:
+	 *   arm5 <periodic_msg_id> <request_id>\r\n
+	 */
+	hdr_len = snprintf(hdr, sizeof(hdr),
+		"atm%lu %lu %lu 0 %lu %lu\r\n",
+		ChannelID, interval_us, pMsg->TxFlags, msg_data_size, request_id);
+
+	if (hdr_len < 0 || (size_t)hdr_len >= sizeof(hdr))
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Internal error formatting atm command");
+		return J2534_ERR_FAILED;
+	}
+
+	if ((size_t)hdr_len + msg_data_size > sizeof(data))
+	{
+		snprintf(LAST_ERROR, LE_LEN,
+			"Periodic command too large: need %zu bytes, buffer is %zu",
+			(size_t)hdr_len + msg_data_size, sizeof(data));
+		return J2534_ERR_BUFFER_FULL;
+	}
+
+	memcpy(&data[pos], hdr, (size_t)hdr_len);
+	pos += (size_t)hdr_len;
+	memcpy(&data[pos], pMsg->Data, msg_data_size);
+	pos += msg_data_size;
+
+	r = usb_send_expect_arm(data, pos, PM_DATA_LEN, 500, request_id, &msg_id);
+	if (r == LIBUSB_SUCCESS)
+	{
+		*pMsgID = msg_id;
+		r = J2534_NOERROR;
+	}
+
+	if (write_log)
+		writelog("EndStartPeriodicMsg\n");
+
+	return error_map(r);
 }
 
 /*
@@ -1658,9 +1912,51 @@ int32_t PassThruStartPeriodicMsg(const unsigned long ChannelID, const PASSTHRU_M
  */
 int32_t PassThruStopPeriodicMsg(const unsigned long ChannelID, const unsigned long msgID)
 {
+	uint8_t data[MAX_LEN];
+	int len;
+	int r;
+	unsigned long request_id;
+	unsigned int aro_seen = 0;
+
+	if (ChannelID != strtoul(&con->channel, NULL, 10))
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+		return J2534_ERR_INVALID_CHANNEL_ID;
+	}
+
+	request_id = tactrix_req_id++;
+	if (tactrix_req_id == 0)
+		tactrix_req_id = 1;
+
 	if (write_log)
-		writelog("StopPeriodic, not supported\n");
-	return J2534_ERR_NOT_SUPPORTED;
+	{
+		snprintf(log_msg, LM_LEN,
+			"StopPeriodicMsg\n\t|\n"
+			"\tChannelID:\t%lu\n"
+			"\tMsgID:\t%lu\n"
+			"\tRequestID:\t%lu\n",
+			ChannelID, msgID, request_id);
+		writelog(log_msg);
+	}
+
+	/* Observed stop command: atn<channel> <periodic_msg_id> <request_id>\r\n */
+	len = snprintf((char *)data, sizeof(data),
+		"atn%lu %lu %lu\r\n", ChannelID, msgID, request_id);
+
+	if (len < 0 || (size_t)len >= sizeof(data))
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Internal error formatting atn command");
+		return J2534_ERR_FAILED;
+	}
+
+	r = usb_send_expect(data, (size_t)len, MAX_LEN, 500, NULL, 1, &aro_seen);
+	if (r == LIBUSB_SUCCESS && aro_seen == 1)
+		r = J2534_NOERROR;
+
+	if (write_log)
+		writelog("EndStopPeriodicMsg\n");
+
+	return error_map(r);
 }
 
 /*

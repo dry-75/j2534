@@ -17,8 +17,8 @@
 #ifndef OP2J2534_H
     #define OP2J2534_H
 
-const char *DLL_VERSION = "3.0.0";
-const char *API_VERSION = "04.04";
+const char *DLL_VERSION = "4.0.0";
+const char *API_VERSION = "05.00";
 
 #define PM_DATA_LEN	4128 // Maixmum length of data in a PASSTHRU_MSG
 
@@ -138,7 +138,7 @@ OP2J2534_API int32_t PassThruWriteMsgs(
     unsigned long *pNumMsgs, const unsigned long Timeout);
 OP2J2534_API int32_t PassThruStartPeriodicMsg(
     const unsigned long ChannelID, const PASSTHRU_MSG *pMsg,
-    const unsigned long *pMsgID, const unsigned long TimeInterval);
+    unsigned long *pMsgID, const unsigned long TimeInterval);
 OP2J2534_API int32_t PassThruStopPeriodicMsg(
     const unsigned long ChannelID, const unsigned long MsgID);
 OP2J2534_API int32_t PassThruStartMsgFilter(
