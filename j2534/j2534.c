@@ -1,4 +1,36 @@
 /*
+ * Original source from:
+ *   git@github.com:NikolaKozina/j2534.git
+ *
+ * Fork modifications by:
+ *   Denis Ryndine <dry@ghostintuit.com>
+ *   Ghost Intuit Pty Ltd
+ *
+ * This fork includes refactoring, protocol handling changes,
+ * periodic-message support, and OpenPort/Tactrix behaviour fixes.
+ *
+ * Notes and limitations:
+ *   - Tactrix protocol details were inferred from testing; no
+ *     official protocol specification was available.
+ *
+ *   - Development and testing focused primarily on CAN
+ *     communication support.
+ *
+ *   - Other protocols may be incomplete, unimplemented,
+ *     incompatible, or untested.
+ *
+ *   - Behaviour may differ from the original implementation,
+ *     including communication sequences and timing.
+ *
+ *   - Tested primarily on:
+ *         Host OS: Linux x86_64
+ *         Device : Tactrix OpenPort 2.0
+ *         FW ver : 1.17.4877
+ *
+ * This file remains subject to the original project license.
+ * Refer to the upstream repository for the original version.
+ */
+/*
   Copyright (C) 2022
   Authors: NikolaKozina
 			Dale Schultz
