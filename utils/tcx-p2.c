@@ -519,6 +519,8 @@ static void usage(const char *argv0)
   printf("                                      800000, 1000000\n");
   printf("  -s, --send <frame>         Send CAN frame. May be repeated up to %lu times.\n", MAX_TX_MSGS);
   printf("  -r, --repeat <ms>          With -s, keep sending every N milliseconds\n");
+  printf("  -p, --periodic <ms>        With one -s frame, start a J2534 periodic TX every N ms\n");
+  printf("                             The app keeps running until Ctrl+C/SIGTERM, then stops it\n");
   printf("  -l, --listen               With -s, also receive/print RX frames\n");
   printf("                             Frame format: [e]CANID#LEN[ data...]\n");
   printf("                             All fields are hex. Prefix ID with 'e' for\n");
@@ -540,6 +542,7 @@ static void usage(const char *argv0)
   printf("  %s -s \"123#3 01 AB FF\" tactrix_0\n", argv0);
   printf("  %s -s \"e18DAF110#8 02 10 03 00 00 00 00 00\" -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -r 1000 -\n", argv0);
+  printf("  %s -s \"123#2 01 02\" -p 1000 -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -\n", argv0);
 }
 
@@ -557,6 +560,7 @@ int main(int argc, char **argv)
   unsigned long send_spec_count = 0UL;
   int listen_while_sending = 0;
   unsigned long repeat_ms = 0UL;
+  unsigned long periodic_ms = 0UL;
   unsigned long connect_flags = 0UL;
   unsigned long bitrate = DEFAULT_BITRATE;
   PASSTHRU_MSG txmsgs[MAX_TX_MSGS];
@@ -646,6 +650,25 @@ int main(int argc, char **argv)
         return 2;
       }
       repeat_ms = val;
+      argi += 2;
+      continue;
+    }
+
+    if (strcmp(a, "-p") == 0 || strcmp(a, "--periodic") == 0) {
+      if (argi + 1 >= argc) {
+        printf("Missing value after %s\n", a);
+        usage(argv[0]);
+        return 2;
+      }
+      const char *v = argv[argi + 1];
+      char *endp = NULL;
+      unsigned long val = strtoul(v, &endp, 10);
+      if (endp == v || (endp != NULL && *endp != '\0') || val == 0UL) {
+        printf("Invalid periodic interval in milliseconds: %s\n", v);
+        usage(argv[0]);
+        return 2;
+      }
+      periodic_ms = val;
       argi += 2;
       continue;
     }
@@ -749,6 +772,10 @@ int main(int argc, char **argv)
   }
 
   signal(SIGINT, on_sigint);
+  signal(SIGTERM, on_sigint);
+#ifdef SIGHUP
+  signal(SIGHUP, on_sigint);
+#endif
 
   printf("Opening device (name=%s)...\n",
          device_name ? (const char *)device_name : "NULL");
@@ -835,6 +862,8 @@ int main(int argc, char **argv)
 
   if (send_spec_count != 0UL) {
     unsigned long send_count = 0UL;
+    unsigned long periodic_msg_id = 0UL;
+    int periodic_active = 0;
     int listening_active = 0;
     unsigned long long next_send_ms = 0ULL;
 
@@ -867,7 +896,48 @@ int main(int argc, char **argv)
       printf("Listening for incoming CAN frames while sending... (Ctrl+C to stop)\n");
     }
 
-    if (repeat_ms != 0UL) {
+    if (periodic_ms != 0UL) {
+      printf("Starting Tactrix/J2534 periodic TX: every %lu ms%s\n",
+             periodic_ms,
+             listen_while_sending ? " with RX polling (Ctrl+C/SIGTERM to stop)" : " (Ctrl+C/SIGTERM to stop)");
+
+      status = PassThruStartPeriodicMsg(channel_id, &txmsgs[0], &periodic_msg_id, periodic_ms);
+      if (status != J2534_NOERROR) {
+        printf("PassThruStartPeriodicMsg failed: %d (%s)\n", status, j2534_err_str(status));
+        print_last_error_if_any();
+        exit_code = 1;
+        goto cleanup;
+      }
+      periodic_active = 1;
+      printf("Periodic TX started: MsgID=%lu\n", periodic_msg_id);
+
+      while (!g_stop) {
+        if (listen_while_sending) {
+          PASSTHRU_MSG msgs[8];
+          unsigned long num_msgs = 8;
+
+          memset(msgs, 0, sizeof(msgs));
+          status = PassThruReadMsgs(channel_id, msgs, &num_msgs, READ_TIMEOUT_MS);
+          if (status == J2534_ERR_TIMEOUT) {
+            continue;
+          }
+          if (status != J2534_NOERROR) {
+            printf("PassThruReadMsgs failed: %d (%s), num_msgs=%lu\n",
+                   status, j2534_err_str(status), num_msgs);
+            print_last_error_if_any();
+            exit_code = 1;
+            goto cleanup;
+          }
+          for (unsigned long i = 0; i < num_msgs; ++i) {
+            printf("RX: ");
+            print_can_frame(&msgs[i]);
+          }
+        } else {
+          sleep_ms_interruptible(READ_TIMEOUT_MS);
+        }
+      }
+      printf("Stopping periodic TX...\n");
+    } else if (repeat_ms != 0UL) {
       printf("Repeat send enabled: every %lu ms%s\n",
              repeat_ms,
              listen_while_sending ? " with RX polling (Ctrl+C to stop)" : " (Ctrl+C to stop)");
@@ -951,6 +1021,20 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    if (periodic_active) {
+      int32_t stop_status = PassThruStopPeriodicMsg(channel_id, periodic_msg_id);
+      if (stop_status != J2534_NOERROR) {
+        printf("PassThruStopPeriodicMsg failed: %d (%s), MsgID=%lu\n",
+               stop_status, j2534_err_str(stop_status), periodic_msg_id);
+        print_last_error_if_any();
+        if (exit_code == 0)
+          exit_code = 1;
+      } else {
+        printf("Periodic TX stopped: MsgID=%lu\n", periodic_msg_id);
+      }
+      periodic_active = 0;
+    }
+
     if (listening_active && fid_std != 0UL) {
       int32_t stop_status = PassThruStopMsgFilter(channel_id, fid_std);
       if (stop_status != J2534_NOERROR) {
