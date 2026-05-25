@@ -1424,7 +1424,7 @@ int32_t PassThruOpen(const void *pName, unsigned long *pDeviceID)
 
 	// open the device
 	strcpy(data, "ata\r\n");
-	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 1, NULL);
 
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("\tInit acknowledged\nInterface Opened\n");
@@ -1454,7 +1454,7 @@ int32_t PassThruClose(const unsigned long DeviceID)
 	{
 		uint8_t data[MAX_LEN];
 		strcpy(data, "atz\r\n");
-		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 1, NULL);
 		r = libusb_release_interface(con->dev_handle, endpoint->intf_num);
 		libusb_close(con->dev_handle);
 		libusb_exit(con->ctx);
@@ -1504,7 +1504,7 @@ int32_t PassThruConnect(const unsigned long DeviceID, const unsigned long protoc
 	int r = J2534_NOERROR;
 	uint8_t data[MAX_LEN];
 	snprintf(data, MAX_LEN, "ato%lu %lu %lu 0\r\n", protocolID, flags, baud);
-	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 1, NULL);
 	*pChannelID = con->channel_id;
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("Connected\n");
@@ -1530,7 +1530,7 @@ int32_t PassThruDisconnect(const unsigned long ChannelID)
 
 	uint8_t data[MAX_LEN];
 	snprintf((char *)data, MAX_LEN, "atc%c\r\n", con->channel_ch);
-	int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+	int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 1, NULL);
 
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("Disconnected\n");
@@ -2323,7 +2323,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 					cfgitem->Parameter, cfgitem->Value);
 				writelog(log_msg);
 			}
-			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 1, NULL);
 		}
 	}
 	if (ioctlID == J2534_READ_VBATT)
