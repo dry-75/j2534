@@ -46,6 +46,17 @@ extern "C" {  // only need to export C interface if
 
 #include <stdint.h>
 
+/* The (sub-set) of protocol values from original J2534 specification. 
+ * See Tactrix's own header what else unit supports. */
+enum j2534_protocol {
+    J1850VPW = 1U,
+    J1850PWM = 2U,
+    ISO9141 = 3U,
+    ISO14230 = 4U,
+    CAN = 5U,
+    ISO15765 = 6U
+};
+
 enum j2534_error {
     J2534_NOERROR,
     J2534_ERR_NOT_SUPPORTED,

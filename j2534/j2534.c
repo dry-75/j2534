@@ -55,8 +55,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 typedef struct _connection
 {
 	uint8_t device_id;
-	int8_t  channel;
-	unsigned long protocol_id;
+	unsigned long channel_id;   /* J2534-facing channel handle. Currently equals protocol_id. */
+	unsigned long protocol_id;  /* J2534 protocol ID used on PassThruConnect. */
+	uint8_t channel_ch;         /* Tactrix ASCII channel char used in USB commands, e.g. '5'. */
 	struct libusb_context *ctx;
 	struct libusb_device_handle *dev_handle;
 } connection_t;
@@ -77,10 +78,10 @@ typedef struct _fifo_msg
 const char *DELIMITERS = " \r\n";
 const uint16_t VENDOR_ID = 0x0403;
 const uint16_t PRODUCT_ID = 0xcc4d;
-const uint8_t ISO9141 = 0x33;
-const uint8_t ISO14230 = 0x34;
-const uint8_t CAN = 0x35;
-const uint8_t ISO15765 = 0x36;
+#define TACTRIX_CH_ISO9141  ((uint8_t)'3')
+#define TACTRIX_CH_ISO14230 ((uint8_t)'4')
+#define TACTRIX_CH_CAN      ((uint8_t)'5')
+#define TACTRIX_CH_ISO15765 ((uint8_t)'6')
 int8_t LAST_ERROR[LE_LEN];
 int littleEndian = TRUE;
 int write_log = FALSE;
@@ -91,6 +92,42 @@ connection_t con[1];
 endpoint_t endpoint[1];
 fifo_msg_t *fifo_head = NULL;
 static unsigned long tactrix_req_id = 1;
+
+
+static int tactrix_channel_ch_from_protocol(unsigned long protocol_id, uint8_t *channel_ch)
+{
+	if (!channel_ch)
+		return FALSE;
+
+	switch (protocol_id)
+	{
+	case ISO9141:
+		*channel_ch = TACTRIX_CH_ISO9141;
+		return TRUE;
+	case ISO14230:
+		*channel_ch = TACTRIX_CH_ISO14230;
+		return TRUE;
+	case CAN:
+		*channel_ch = TACTRIX_CH_CAN;
+		return TRUE;
+	case ISO15765:
+		*channel_ch = TACTRIX_CH_ISO15765;
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+static int validate_channel_id(unsigned long ChannelID)
+{
+	if (ChannelID != con->channel_id)
+	{
+		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+		return FALSE;
+	}
+
+	return TRUE;
+}
 
 
 enum rx_msg_type {
@@ -603,7 +640,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 	if (packet_type == TX_DONE)
 	{
 		msgBuf->Timestamp = parse_ts(p + 5);
-		if (channel_id == ISO15765)
+		if (channel_id == TACTRIX_CH_ISO15765)
 		{
 			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
 			dataSize = msgBuf->DataSize + (pkt_len - 5);
@@ -615,7 +652,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 	else if (packet_type == TX_LB_START_IND || packet_type == NORM_MSG_START_IND)
 	{
 		msgBuf->Timestamp = parse_ts(p + 5);
-		if (channel_id == CAN || channel_id == ISO15765)
+		if (channel_id == TACTRIX_CH_CAN || channel_id == TACTRIX_CH_ISO15765)
 		{
 			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
 			dataSize = msgBuf->DataSize + (pkt_len - 5);
@@ -623,7 +660,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 			msgBuf->ExtraDataIndex = 0;
 			msgBuf->RxStatus = 2;
 		}
-		else if (channel_id == ISO9141 || channel_id == ISO14230)
+		else if (channel_id == TACTRIX_CH_ISO9141 || channel_id == TACTRIX_CH_ISO14230)
 		{
 			msgBuf->DataSize = 0;
 			msgBuf->ExtraDataIndex = 0;
@@ -636,7 +673,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 		if (is_ext)
 			msgBuf->RxStatus |= TACTRIX_EXT_ID_FLAG;
 
-		if (channel_id == CAN || channel_id == ISO15765)
+		if (channel_id == TACTRIX_CH_CAN || channel_id == TACTRIX_CH_ISO15765)
 		{
 			msgBuf->Timestamp = parse_ts(p + 5);
 			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
@@ -644,7 +681,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 			msgBuf->DataSize = dataSize;
 			msgBuf->ExtraDataIndex = dataSize;
 		}
-		else if (channel_id == ISO9141 || channel_id == ISO14230)
+		else if (channel_id == TACTRIX_CH_ISO9141 || channel_id == TACTRIX_CH_ISO14230)
 		{
 			datacopy(msgBuf, (const int8_t *)p, 0, 5, (pkt_len - 1));
 			dataSize = msgBuf->DataSize + (pkt_len - 1);
@@ -655,7 +692,7 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 	else if (packet_type == RX_MSG_END_IND || packet_type == EXT_ADDR_MSG_END_IND || packet_type == LB_MSG_END_IND)
 	{
 		msgBuf->Timestamp = parse_ts(p + 5);
-		if (channel_id == CAN || channel_id == ISO15765)
+		if (channel_id == TACTRIX_CH_CAN || channel_id == TACTRIX_CH_ISO15765)
 		{
 			datacopy(msgBuf, (const int8_t *)p, 4, 5, (pkt_len - 1));
 			dataSize = msgBuf->DataSize + (pkt_len - 5);
@@ -735,7 +772,7 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			break;
 		}
 
-		if (p[2] == con->channel)
+		if (p[2] == con->channel_ch)
 		{
 			uint16_t frame_len = 0;
 
@@ -759,7 +796,7 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			if (remaining < 10)
 				break;
 
-			if (p[i] != (uint8_t)con->channel)
+			if (p[i] != con->channel_ch)
 				break;
 
 			i++;
@@ -1454,29 +1491,21 @@ int32_t PassThruConnect(const unsigned long DeviceID, const unsigned long protoc
 		return J2534_ERR_INVALID_DEVICE_ID;
 	}
 
-	switch ((int)protocolID) {
-	case 3:
-		con->channel = ISO9141;
-		break;
-	case 4:
-		con->channel = ISO14230;
-		break;
-	case 5:
-		con->channel = CAN;
-		break;
-	case 6:
-		con->channel = ISO15765;
-		break;
-	default:
+	if (!tactrix_channel_ch_from_protocol(protocolID, &con->channel_ch))
 		return J2534_ERR_INVALID_PROTOCOL_ID;
-	}
+
+	/* For now this library uses the J2534 protocol ID as the channel handle.
+	 * Keep this as a separate field so a future implementation can allocate
+	 * independent channel IDs without changing the Tactrix ASCII channel char.
+	 */
+	con->channel_id = protocolID;
+	con->protocol_id = protocolID;
 
 	int r = J2534_NOERROR;
 	uint8_t data[MAX_LEN];
 	snprintf(data, MAX_LEN, "ato%lu %lu %lu 0\r\n", protocolID, flags, baud);
 	r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
-	*pChannelID = protocolID;
-	con->protocol_id = protocolID;
+	*pChannelID = con->channel_id;
 	if (write_log && r == LIBUSB_SUCCESS)
 		writelog("Connected\n");
 	return error_map(r);
@@ -1493,17 +1522,14 @@ int32_t PassThruDisconnect(const unsigned long ChannelID)
 		writelog(log_msg);
 	}
 
-	if (ChannelID != strtoul(&con->channel, NULL, 10))
-	{
-		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+	if (!validate_channel_id(ChannelID))
 		return J2534_ERR_INVALID_CHANNEL_ID;
-	}
 
 	// If any messages in the FIFO queue delete them
 	flush_queue();
 
 	uint8_t data[MAX_LEN];
-	snprintf(data, MAX_LEN, "atc%lu\r\n", ChannelID);
+	snprintf((char *)data, MAX_LEN, "atc%c\r\n", con->channel_ch);
 	int r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
 
 	if (write_log && r == LIBUSB_SUCCESS)
@@ -1523,11 +1549,8 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 		return J2534_ERR_NULL_PARAMETER;
 	}
 
-	if (ChannelID != strtoul(&con->channel, NULL, 10))
-	{
-		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+	if (!validate_channel_id(ChannelID))
 		return J2534_ERR_INVALID_CHANNEL_ID;
-	}
 
 	uint32_t timeout = Timeout;
 	unsigned long requested_cnt = *pNumMsgs;
@@ -1728,8 +1751,8 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 		if (timeInterval != 0)
 		{
 			hdr_len = snprintf(hdr, sizeof(hdr),
-				"att%lu %lu %lu %lu %lu\r\n",
-				ChannelID,
+				"att%c %lu %lu %lu %lu\r\n",
+				con->channel_ch,
 				msg_data_size,
 				pMsg[i].TxFlags,
 				timeout_us,
@@ -1738,8 +1761,8 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 		else
 		{
 			hdr_len = snprintf(hdr, sizeof(hdr),
-				"att%lu %lu %lu\r\n",
-				ChannelID,
+				"att%c %lu %lu\r\n",
+				con->channel_ch,
 				msg_data_size,
 				pMsg[i].TxFlags);
 		}
@@ -1830,11 +1853,8 @@ int32_t PassThruStartPeriodicMsg(const unsigned long ChannelID, const PASSTHRU_M
 		return J2534_ERR_NULL_PARAMETER;
 	}
 
-	if (ChannelID != strtoul(&con->channel, NULL, 10))
-	{
-		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+	if (!validate_channel_id(ChannelID))
 		return J2534_ERR_INVALID_CHANNEL_ID;
-	}
 
 	msg_data_size = pMsg->DataSize;
 	if (msg_data_size == 0 || msg_data_size > PM_DATA_LEN)
@@ -1872,8 +1892,8 @@ int32_t PassThruStartPeriodicMsg(const unsigned long ChannelID, const PASSTHRU_M
 	 *   arm5 <periodic_msg_id> <request_id>\r\n
 	 */
 	hdr_len = snprintf(hdr, sizeof(hdr),
-		"atm%lu %lu %lu 0 %lu %lu\r\n",
-		ChannelID, interval_us, pMsg->TxFlags, msg_data_size, request_id);
+		"atm%c %lu %lu 0 %lu %lu\r\n",
+		con->channel_ch, interval_us, pMsg->TxFlags, msg_data_size, request_id);
 
 	if (hdr_len < 0 || (size_t)hdr_len >= sizeof(hdr))
 	{
@@ -1918,11 +1938,8 @@ int32_t PassThruStopPeriodicMsg(const unsigned long ChannelID, const unsigned lo
 	unsigned long request_id;
 	unsigned int aro_seen = 0;
 
-	if (ChannelID != strtoul(&con->channel, NULL, 10))
-	{
-		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
+	if (!validate_channel_id(ChannelID))
 		return J2534_ERR_INVALID_CHANNEL_ID;
-	}
 
 	request_id = tactrix_req_id++;
 	if (tactrix_req_id == 0)
@@ -1941,7 +1958,7 @@ int32_t PassThruStopPeriodicMsg(const unsigned long ChannelID, const unsigned lo
 
 	/* Observed stop command: atn<channel> <periodic_msg_id> <request_id>\r\n */
 	len = snprintf((char *)data, sizeof(data),
-		"atn%lu %lu %lu\r\n", ChannelID, msgID, request_id);
+		"atn%c %lu %lu\r\n", con->channel_ch, msgID, request_id);
 
 	if (len < 0 || (size_t)len >= sizeof(data))
 	{
@@ -2014,7 +2031,7 @@ int32_t PassThruStartMsgFilter(const unsigned long ChannelID, const unsigned lon
 	}
 
 	uint8_t data[MAX_LEN];
-	snprintf(data, MAX_LEN, "atf%lu %lu %lu %lu\r\n", ChannelID,
+	snprintf((char *)data, MAX_LEN, "atf%c %lu %lu %lu\r\n", con->channel_ch,
 		FilterType, pMaskMsg->TxFlags, pMaskMsg->DataSize);
 
 	// append the mask, pattern and flow control bytes keeping track of the final byte count
@@ -2086,16 +2103,15 @@ int32_t PassThruStopMsgFilter(const unsigned long ChannelID, const unsigned long
 	}
 
 	int r = J2534_NOERROR;
-	if (ChannelID != strtoul(&con->channel, NULL, 10))
+	if (!validate_channel_id(ChannelID))
 	{
-		snprintf(LAST_ERROR, LE_LEN, "Error: Invalid ChannelID");
 		r = J2534_ERR_INVALID_CHANNEL_ID;
 	}
 	else
 	{
 		uint8_t data[MAX_LEN];
-		snprintf(data, MAX_LEN, "atk%lu %lu\r\n", ChannelID, msgID);
-		r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, NULL, 0, NULL);
+		snprintf((char *)data, MAX_LEN, "atk%c %lu\r\n", con->channel_ch, msgID);
+		r = usb_send_expect(data, strlen((char *)data), MAX_LEN, 2000, NULL, 0, NULL);
 	}
 	if (write_log)
 		writelog("EndStopMsgFilter\n");
@@ -2230,7 +2246,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 		for (i = 0; i < par_cnt; ++i)
 		{
 			cfgitem = &inputlist->ConfigPtr[i];
-			snprintf(data, MAX_LEN, "atg%lu %lu\r\n", ChannelID, cfgitem->Parameter);
+			snprintf((char *)data, MAX_LEN, "atg%c %lu\r\n", con->channel_ch, cfgitem->Parameter);
 			r = usb_send_expect(data, strlen(data), MAX_LEN, 2000, "arg", 0, NULL);
 
 			if (data[0] == 0x61		// a
@@ -2299,7 +2315,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 		for (i = 0; i < par_cnt; ++i)
 		{
 			cfgitem = &inputlist->ConfigPtr[i];
-			snprintf(data, MAX_LEN, "ats%lu %lu %lu\r\n", ChannelID, cfgitem->Parameter, cfgitem->Value);
+			snprintf((char *)data, MAX_LEN, "ats%c %lu %lu\r\n", con->channel_ch, cfgitem->Parameter, cfgitem->Value);
 			if (write_log)
 			{
 				snprintf(log_msg, LM_LEN,
@@ -2389,7 +2405,7 @@ int32_t PassThruIoctl(const unsigned long ChannelID, const unsigned long ioctlID
 				writelog("[FAST INIT]\n");
 				writelogpassthrumsg(pMsg);
 			}
-			snprintf(data, MAX_LEN, "aty%lu %lu 0\r\n", ChannelID, pMsg->DataSize);
+			snprintf((char *)data, MAX_LEN, "aty%c %lu 0\r\n", con->channel_ch, pMsg->DataSize);
 			strln = strlen(data);
 			for (i = 0; i < len; ++i)
 				data[strln++] = pMsg->Data[i];
