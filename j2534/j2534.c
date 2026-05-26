@@ -123,8 +123,129 @@ FILE *logfile;
 connection_t con[1];
 endpoint_t endpoint[1];
 fifo_msg_t *fifo_head = NULL;
+
 static unsigned long tactrix_req_id = 1;
 
+#define TACTRIX_WRITE_REQ_MIN     1UL
+#define TACTRIX_WRITE_REQ_MAX     64UL
+#define TACTRIX_WRITE_REQ_COUNT   64U
+
+/*Forwared declare. */
+static void writelog(const char *str);
+
+typedef struct _tactrix_write_req
+{
+	int in_use;
+	unsigned long request_id;
+	PASSTHRU_MSG msg;
+} tactrix_write_req_t;
+
+static tactrix_write_req_t tactrix_write_reqs[TACTRIX_WRITE_REQ_COUNT];
+static uint64_t tactrix_write_req_busy_mask = 0;
+
+static int tactrix_is_channel_response(uint8_t response_ch)
+{
+	return response_ch == con->channel_ch;
+}
+
+static void tactrix_clear_write_req_slot(unsigned int idx)
+{
+	if (idx >= TACTRIX_WRITE_REQ_COUNT)
+		return;
+
+	memset(&tactrix_write_reqs[idx], 0, sizeof(tactrix_write_reqs[idx]));
+	tactrix_write_req_busy_mask &= ~(1ULL << idx);
+}
+
+static void tactrix_clear_write_req_id(unsigned long request_id)
+{
+	if (request_id < TACTRIX_WRITE_REQ_MIN || request_id > TACTRIX_WRITE_REQ_MAX)
+		return;
+
+	tactrix_clear_write_req_slot((unsigned int)(request_id - TACTRIX_WRITE_REQ_MIN));
+}
+
+static int tactrix_write_req_is_outstanding(unsigned long request_id)
+{
+	unsigned int idx;
+
+	if (request_id < TACTRIX_WRITE_REQ_MIN || request_id > TACTRIX_WRITE_REQ_MAX)
+		return FALSE;
+
+	idx = (unsigned int)(request_id - TACTRIX_WRITE_REQ_MIN);
+	return (tactrix_write_req_busy_mask & (1ULL << idx)) != 0 &&
+		tactrix_write_reqs[idx].in_use;
+}
+
+static const PASSTHRU_MSG *tactrix_find_write_req(unsigned long request_id)
+{
+	unsigned int idx;
+
+	if (!tactrix_write_req_is_outstanding(request_id))
+		return NULL;
+
+	idx = (unsigned int)(request_id - TACTRIX_WRITE_REQ_MIN);
+	return &tactrix_write_reqs[idx].msg;
+}
+
+static int tactrix_alloc_write_req(const PASSTHRU_MSG *msg, unsigned long *request_id_out)
+{
+	uint64_t free_mask = ~tactrix_write_req_busy_mask;
+	unsigned int idx;
+
+	if (!msg || !request_id_out)
+		return FALSE;
+
+	if (free_mask == 0)
+		return FALSE;
+
+	/* The bitmap tells us if there is a free request slot without scanning the
+	 * request array. The short loop below only finds the first set bit in the
+	 * bitmap and is bounded to the 64 valid request ids.
+	 */
+	for (idx = 0; idx < TACTRIX_WRITE_REQ_COUNT; idx++)
+	{
+		if (free_mask & (1ULL << idx))
+			break;
+	}
+
+	if (idx >= TACTRIX_WRITE_REQ_COUNT)
+		return FALSE;
+
+	memset(&tactrix_write_reqs[idx], 0, sizeof(tactrix_write_reqs[idx]));
+	tactrix_write_reqs[idx].in_use = TRUE;
+	tactrix_write_reqs[idx].request_id = TACTRIX_WRITE_REQ_MIN + idx;
+	tactrix_write_reqs[idx].msg = *msg;
+	tactrix_write_req_busy_mask |= (1ULL << idx);
+
+	*request_id_out = tactrix_write_reqs[idx].request_id;
+
+	if (write_log)
+	{
+		snprintf(log_msg, LM_LEN,
+			"\tAllocated write request id %lu\n",
+			*request_id_out);
+		writelog(log_msg);
+	}
+
+	return TRUE;
+}
+
+static int tactrix_complete_write_req(unsigned long request_id)
+{
+	if (!tactrix_write_req_is_outstanding(request_id))
+		return FALSE;
+
+	if (write_log)
+	{
+		snprintf(log_msg, LM_LEN,
+			"\tCompleted write request id %lu\n", request_id);
+		writelog(log_msg);
+	}
+
+	tactrix_clear_write_req_id(request_id);
+	return TRUE;
+}
 
 static int tactrix_channel_ch_from_protocol(unsigned long protocol_id, uint8_t *channel_ch)
 {
@@ -804,7 +925,7 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			break;
 		}
 
-		if (p[2] == con->channel_ch)
+		if (tactrix_is_channel_response(p[2]))
 		{
 			uint16_t frame_len = 0;
 
@@ -828,7 +949,7 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			if (remaining < 10)
 				break;
 
-			if (p[i] != con->channel_ch)
+			if (!tactrix_is_channel_response(p[i]))
 				break;
 
 			i++;
@@ -875,10 +996,10 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			continue;
 		}
 
-		if (p[2] == 0x6F) /* 'o': aro\r\n or aro <decimal>\r\n */
+		if (p[2] == 0x6F) /* 'o': aro\r\n or aro <request_id>\r\n */
 		{
 			uint16_t i = 3;
-			uint32_t extra = 0;
+			uint32_t request_id = 0;
 
 			if (remaining < 5)
 				break;
@@ -886,26 +1007,26 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			/*
 			 * Accept:
 			 *   aro\r\n
-			 *   aro <decimal>\r\n
+			 *   aro <request_id>\r\n
 			 */
 			if (p[i] == 0x20) /* space */
 			{
-				char numbuf[16];
+				char reqbuf[16];
 				uint16_t n = 0;
-				unsigned long extra_num = 0;
+				unsigned long reqnum = 0;
 
 				i++; /* skip space */
 
 				while (i < remaining && p[i] != 0x0D &&
-					n < (sizeof(numbuf) - 1))
+					n < (sizeof(reqbuf) - 1))
 				{
-					numbuf[n++] = (char)p[i++];
+					reqbuf[n++] = (char)p[i++];
 				}
 
 				if (n == 0)
 					break;
 
-				numbuf[n] = '\0';
+				reqbuf[n] = '\0';
 
 				if (i + 1 >= remaining)
 					break;
@@ -914,14 +1035,21 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 					break;
 
 				errno = 0;
-				extra_num = strtoul(numbuf, NULL, 10);
-				if (!is_valid(extra_num))
+				reqnum = strtoul(reqbuf, NULL, 10);
+				if (!is_valid(reqnum))
 					break;
 
-				extra = (uint32_t)extra_num;
+				request_id = (uint32_t)reqnum;
+
+				if (!tactrix_complete_write_req(request_id) && write_log)
+				{
+					snprintf(log_msg, LM_LEN,
+						"\tUnmatched aro for request id %u\n", request_id);
+					writelog(log_msg);
+				}
 
 				if (!add_tactrix_resp(resps, &resp_count,
-					TACTRIX_RESP_OK, 0, extra))
+					TACTRIX_RESP_OK, 0, request_id))
 					break;
 
 				bytes_processed += i + 2;
@@ -939,18 +1067,47 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			}
 		}
 
-		if (p[2] == 0x65) /* 'e': are <decimal>\r\n */
+		if (p[2] == 0x65) /* 'e': are <error>\r\n or are <error> <request_id>\r\n */
 		{
 			char errbuf[16];
+			char reqbuf[16];
 			uint16_t i = 4;
 			uint16_t n = 0;
 			unsigned long errnum = 0;
+			unsigned long reqnum = 0;
+			uint32_t request_id = 0;
 
 			if (remaining < 6 || p[3] != 0x20)
 				break;
 
-			while (i < remaining && p[i] != 0x0D && n < (sizeof(errbuf) - 1))
+			while (i < remaining && p[i] != 0x20 && p[i] != 0x0D &&
+				n < (sizeof(errbuf) - 1))
 				errbuf[n++] = (char)p[i++];
+
+			if (n == 0 || i >= remaining)
+				break;
+
+			errbuf[n] = '\0';
+
+			if (p[i] == 0x20)
+			{
+				i++;
+				n = 0;
+				while (i < remaining && p[i] != 0x0D &&
+					n < (sizeof(reqbuf) - 1))
+					reqbuf[n++] = (char)p[i++];
+
+				if (n == 0)
+					break;
+
+				reqbuf[n] = '\0';
+				errno = 0;
+				reqnum = strtoul(reqbuf, NULL, 10);
+				if (!is_valid(reqnum))
+					break;
+
+				request_id = (uint32_t)reqnum;
+			}
 
 			if (i + 1 >= remaining)
 				break;
@@ -958,13 +1115,22 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			if (p[i] != 0x0D || p[i + 1] != 0x0A)
 				break;
 
-			errbuf[n] = '\0';
 			errno = 0;
 			errnum = strtoul(errbuf, NULL, 10);
 			if (!is_valid(errnum))
 				break;
 
-			if (!add_tactrix_resp(resps, &resp_count, TACTRIX_RESP_ERR, (uint32_t)errnum, 0))
+			if (request_id != 0 &&
+				!tactrix_complete_write_req(request_id) && write_log)
+			{
+				snprintf(log_msg, LM_LEN,
+					"\tUnmatched are %lu for request id %u\n",
+					errnum, request_id);
+				writelog(log_msg);
+			}
+
+			if (!add_tactrix_resp(resps, &resp_count,
+				TACTRIX_RESP_ERR, (uint32_t)errnum, request_id))
 				break;
 
 			bytes_processed += i + 2;
@@ -1740,7 +1906,10 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 	uint8_t data[PM_DATA_LEN];
 	size_t pos = 0;
 	int r = LIBUSB_SUCCESS;
+	unsigned long request_ids[TACTRIX_WRITE_REQ_COUNT];
+	unsigned int request_id_count = 0;
 
+	memset(request_ids, 0, sizeof(request_ids));
 	*pNumMsgs = 0;
 
 	for (i = 0; i < msg_cnt; i++)
@@ -1782,13 +1951,30 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 		 */
 		if (timeInterval != 0)
 		{
+			unsigned long request_id = 0;
+
+			if (request_id_count >= TACTRIX_WRITE_REQ_COUNT ||
+				!tactrix_alloc_write_req(&pMsg[i], &request_id))
+			{
+				unsigned int j;
+
+				for (j = 0; j < request_id_count; j++)
+					tactrix_clear_write_req_id(request_ids[j]);
+
+				snprintf(LAST_ERROR, LE_LEN,
+					"No free write request id available");
+				return J2534_ERR_BUFFER_FULL;
+			}
+
+			request_ids[request_id_count++] = request_id;
+
 			hdr_len = snprintf(hdr, sizeof(hdr),
 				"att%c %lu %lu %lu %lu\r\n",
 				con->channel_ch,
 				msg_data_size,
 				pMsg[i].TxFlags,
 				timeout_us,
-				pMsg[i].ProtocolID);
+				request_id);
 		}
 		else
 		{
@@ -1801,6 +1987,11 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 
 		if (hdr_len < 0 || (size_t)hdr_len >= sizeof(hdr))
 		{
+			unsigned int j;
+
+			for (j = 0; j < request_id_count; j++)
+				tactrix_clear_write_req_id(request_ids[j]);
+
 			snprintf(LAST_ERROR, LE_LEN,
 				"Internal error formatting att command");
 
@@ -1822,6 +2013,13 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 					i, pos, hdr_len, msg_data_size, PM_DATA_LEN);
 
 				writelog(log_msg);
+			}
+
+			{
+				unsigned int j;
+
+				for (j = 0; j < request_id_count; j++)
+					tactrix_clear_write_req_id(request_ids[j]);
 			}
 
 			return J2534_ERR_BUFFER_FULL;
@@ -1855,6 +2053,14 @@ int32_t PassThruWriteMsgs(const unsigned long ChannelID, const PASSTHRU_MSG *pMs
 			if (r == LIBUSB_SUCCESS && aro_seen == msg_cnt)
 				r = J2534_NOERROR;
 		}
+	}
+
+	if (r != LIBUSB_SUCCESS && request_id_count)
+	{
+		unsigned int j;
+
+		for (j = 0; j < request_id_count; j++)
+			tactrix_clear_write_req_id(request_ids[j]);
 	}
 
 	if (write_log)
