@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 /*
- * test2.c: Linux console app to test receiving all CAN frames - std and
- *          ext ID frames - with Taxtrix OpenPort 2.0 logger on USB port.
+ * tcx-p2.c: Linux console app to test j2534 library functionality.
+ *
  *
  */
 #include "j2534.h"
@@ -411,16 +411,19 @@ static void print_can_frame(const PASSTHRU_MSG *m)
   can_id = is_ext ? (raw_id & 0x1FFFFFFFUL) : (raw_id & 0x7FFUL);
   payload_len = m->DataSize - payload_offset;
 
-  printf("ts=%lu proto=%lu %s id=0x%0*lX dlc=%lu data",
+  printf("ts=%lu proto=%lu %s id=0x%08lX dlc=%lu data",
          m->Timestamp,
          m->ProtocolID,
          is_ext ? "EXT" : "STD",
-         is_ext ? 8 : 3,
          (unsigned long)can_id,
          payload_len);
 
   for (unsigned long i = 0; i < payload_len; ++i) {
     printf(" %02X", m->Data[payload_offset + i]);
+  }
+
+  for (unsigned long i = payload_len; i < 8UL; ++i) {
+    printf("   ");
   }
 
   printf("  [RxStatus=0x%08lx TxFlags=0x%08lx ExtraDataIndex=%lu]\n",
