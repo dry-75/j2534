@@ -1735,6 +1735,16 @@ int32_t PassThruDisconnect(const unsigned long ChannelID)
 	return error_map(r);
 }
 
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return ((uint64_t)ts.tv_sec * 1000ULL) +
+           ((uint64_t)ts.tv_nsec / 1000000ULL);
+}
+
 /*
   Read message(s) from a protocol channel.
  */
@@ -1780,21 +1790,62 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 		remaining_cnt--;
 	}
 
-	/* If caller requested count has been satisfied, return success */
-	if (remaining_cnt == 0)
-    return J2534_NOERROR;
+  if (remaining_cnt == 0) {
+      /*
+      * Caller's request is already satisfied from our queue.
+      * Opportunistically poll USB once so the device/USB FIFO does not build up.
+      * Do not let this affect the API result.
+      */
+      int bytes_read = 0;
+      uint8_t *last = NULL;
+      uint16_t processed = 0;
+      TACTRIX_RESP **resps = NULL;
+
+      r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
+          data, PM_DATA_LEN, &bytes_read, 1);
+
+      if (r == LIBUSB_SUCCESS && bytes_read > 0) {
+          resps = process_incoming(data, (uint16_t)bytes_read, &last, &processed);
+          free_tactrix_resps(resps);
+      }
+
+      return J2534_NOERROR;
+  }
+
+	uint64_t start_ms = monotonic_ms();
+  uint64_t deadline_ms = start_ms + Timeout;
 
 	while (remaining_cnt)
 	{
-		int bytes_read = 0;
-		uint8_t *last = NULL;
-		uint16_t processed = 0;
-		TACTRIX_RESP **resps = NULL;
-		unsigned int i = 0;
-		unsigned long before = *pNumMsgs;
+    int bytes_read = 0;
+    uint8_t *last = NULL;
+    uint16_t processed = 0;
+    TACTRIX_RESP **resps = NULL;
+    unsigned int i = 0;
+    //unsigned long before = *pNumMsgs;
+    uint32_t usb_timeout;
+    uint64_t now_ms;
+
+    now_ms = monotonic_ms();
+
+    if (Timeout == 0) {
+        /* J2534 Timeout == 0 should mean don't wait.
+         * libusb timeout 0 means wait forever, so do not pass 0.
+         */
+        usb_timeout = 1;
+    } else {
+        if (now_ms >= deadline_ms)
+            break;
+        usb_timeout = (uint32_t)(deadline_ms - now_ms);
+        /* Once we already have at least one message for caller,
+         * only do a very short drain read.
+         */
+        if (*pNumMsgs > 0 && usb_timeout > 1)
+            usb_timeout = 1;
+    }
 
 		r = libusb_bulk_transfer(con->dev_handle, endpoint->addr_in,
-			data, PM_DATA_LEN, &bytes_read, timeout);
+			data, PM_DATA_LEN, &bytes_read, usb_timeout);
 
 		if (r != LIBUSB_SUCCESS)
 		{
@@ -1854,8 +1905,8 @@ int32_t PassThruReadMsgs(const unsigned long ChannelID, PASSTHRU_MSG *pMsg,
 			remaining_cnt--;
 		}
 
-		if (*pNumMsgs == before)
-			break;
+		// if (*pNumMsgs == before)
+		// 	break;
 	}
 
 	if (write_log)
