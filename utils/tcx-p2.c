@@ -313,6 +313,53 @@ static int32_t send_can_frames(unsigned long channel_id,
   return st;
 }
 
+static unsigned long compute_min_send_interval_ms(const int *is_ext,
+                                                  const unsigned long *payload_len,
+                                                  unsigned long msg_count,
+                                                  unsigned long bitrate)
+{
+  unsigned long long total_bits = 0ULL;
+  unsigned long long ms;
+
+  if (bitrate == 0UL) {
+    return 1UL;
+  }
+
+  for (unsigned long i = 0; i < msg_count; ++i) {
+    unsigned long dlc = payload_len != NULL ? payload_len[i] : 8UL;
+    unsigned long long frame_bits;
+
+    if (dlc > 8UL) {
+      dlc = 8UL;
+    }
+
+    /*
+     * Approximate conservative on-wire CAN 2.0 frame length, including
+     * arbitration/control/CRC/ACK/EOF/intermission and a margin for stuffing.
+     */
+    if (is_ext != NULL && is_ext[i]) {
+      frame_bits = 80ULL + ((unsigned long long)dlc * 8ULL);
+    } else {
+      frame_bits = 60ULL + ((unsigned long long)dlc * 8ULL);
+    }
+
+    total_bits += frame_bits + (frame_bits / 5ULL);
+  }
+
+  ms = (total_bits * 1000ULL + ((unsigned long long)bitrate - 1ULL)) /
+       (unsigned long long)bitrate;
+
+  if (ms < 1ULL) {
+    ms = 1ULL;
+  }
+
+  if (ms > 1000ULL) {
+    ms = 1000ULL;
+  }
+
+  return (unsigned long)ms;
+}
+
 static void sleep_ms_interruptible(unsigned long ms)
 {
   struct timespec req;
@@ -521,6 +568,7 @@ static void usage(const char *argv0)
   printf("                                      100000, 125000, 250000, 500000,\n");
   printf("                                      800000, 1000000\n");
   printf("  -s, --send <frame>         Send CAN frame. May be repeated up to %lu times.\n", MAX_TX_MSGS);
+  printf("  -c, --count <count>        With -s, send the full -s frame list N times\n");
   printf("  -r, --repeat <ms>          With -s, keep sending every N milliseconds\n");
   printf("  -p, --periodic <ms>        With one -s frame, start a J2534 periodic TX every N ms\n");
   printf("                             The app keeps running until Ctrl+C/SIGTERM, then stops it\n");
@@ -547,6 +595,8 @@ static void usage(const char *argv0)
   printf("  %s -s \"123#2 01 02\" -r 1000 -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -p 1000 -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -\n", argv0);
+  printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -c 5 tactrix_0 both\n", argv0);
+  printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -c 10 -r 400 -l -\n", argv0);
 }
 
 int main(int argc, char **argv)
@@ -563,6 +613,7 @@ int main(int argc, char **argv)
   unsigned long send_spec_count = 0UL;
   int listen_while_sending = 0;
   unsigned long repeat_ms = 0UL;
+  unsigned long send_limit = 0UL;
   unsigned long periodic_ms = 0UL;
   unsigned long connect_flags = 0UL;
   unsigned long bitrate = DEFAULT_BITRATE;
@@ -635,6 +686,25 @@ int main(int argc, char **argv)
     if (strcmp(a, "-l") == 0 || strcmp(a, "--listen") == 0) {
       listen_while_sending = 1;
       argi += 1;
+      continue;
+    }
+
+    if (strcmp(a, "-c") == 0 || strcmp(a, "--count") == 0) {
+      if (argi + 1 >= argc) {
+        printf("Missing value after %s\n", a);
+        usage(argv[0]);
+        return 2;
+      }
+      const char *v = argv[argi + 1];
+      char *endp = NULL;
+      unsigned long val = strtoul(v, &endp, 10);
+      if (endp == v || (endp != NULL && *endp != '\0') || val == 0UL) {
+        printf("Invalid send frame count: %s\n", v);
+        usage(argv[0]);
+        return 2;
+      }
+      send_limit = val;
+      argi += 2;
       continue;
     }
 
@@ -712,6 +782,18 @@ int main(int argc, char **argv)
 
   if (repeat_ms != 0UL && send_spec_count == 0UL) {
     printf("--repeat/-r may only be used together with --send/-s\n");
+    usage(argv[0]);
+    return 2;
+  }
+
+  if (send_limit != 0UL && send_spec_count == 0UL) {
+    printf("--count/-c may only be used together with --send/-s\n");
+    usage(argv[0]);
+    return 2;
+  }
+
+  if (periodic_ms != 0UL && send_limit != 0UL) {
+    printf("--count/-c is not supported with J2534 periodic TX (-p)\n");
     usage(argv[0]);
     return 2;
   }
@@ -865,6 +947,7 @@ int main(int argc, char **argv)
 
   if (send_spec_count != 0UL) {
     unsigned long send_count = 0UL;
+    unsigned long send_cycle_count = 0UL;
     unsigned long periodic_msg_id = 0UL;
     int periodic_active = 0;
     int listening_active = 0;
@@ -940,14 +1023,54 @@ int main(int argc, char **argv)
         }
       }
       printf("Stopping periodic TX...\n");
-    } else if (repeat_ms != 0UL) {
-      printf("Repeat send enabled: every %lu ms%s\n",
-             repeat_ms,
+    } else if (repeat_ms != 0UL || send_limit != 0UL) {
+      unsigned long interval_ms = repeat_ms;
+      int limited_send = (send_limit != 0UL);
+
+      if (interval_ms == 0UL) {
+        interval_ms = compute_min_send_interval_ms(tx_is_ext, tx_payload_len,
+                                                   send_spec_count, bitrate);
+      }
+
+      printf("Repeat send enabled: every %lu ms", interval_ms);
+      if (limited_send) {
+        printf(", %lu full send cycle%s (%lu total CAN frame%s)",
+               send_limit, send_limit == 1UL ? "" : "s",
+               send_limit * send_spec_count,
+               (send_limit * send_spec_count) == 1UL ? "" : "s");
+      }
+      printf("%s\n",
              listen_while_sending ? " with RX polling (Ctrl+C to stop)" : " (Ctrl+C to stop)");
 
       next_send_ms = monotonic_time_ms();
       while (!g_stop) {
         unsigned long long now_ms = monotonic_time_ms();
+
+        if (limited_send && send_cycle_count >= send_limit) {
+          if (listen_while_sending) {
+            PASSTHRU_MSG msgs[8];
+            unsigned long num_msgs = 8;
+
+            memset(msgs, 0, sizeof(msgs));
+            status = PassThruReadMsgs(channel_id, msgs, &num_msgs, READ_TIMEOUT_MS);
+            if (status == J2534_ERR_TIMEOUT) {
+              continue;
+            }
+            if (status != J2534_NOERROR) {
+              printf("PassThruReadMsgs failed: %d (%s), num_msgs=%lu\n",
+                     status, j2534_err_str(status), num_msgs);
+              print_last_error_if_any();
+              exit_code = 1;
+              goto cleanup;
+            }
+            for (unsigned long i = 0; i < num_msgs; ++i) {
+              printf("RX: ");
+              print_can_frame(&msgs[i]);
+            }
+            continue;
+          }
+          break;
+        }
 
         if (now_ms >= next_send_ms) {
           status = send_can_frames(channel_id, txmsgs, send_spec_count);
@@ -958,7 +1081,8 @@ int main(int argc, char **argv)
             goto cleanup;
           }
           send_count += send_spec_count;
-          next_send_ms = now_ms + (unsigned long long)repeat_ms;
+          send_cycle_count++;
+          next_send_ms = now_ms + (unsigned long long)interval_ms;
           continue;
         }
 
@@ -987,7 +1111,9 @@ int main(int argc, char **argv)
           sleep_ms_interruptible((unsigned long)(next_send_ms - now_ms));
         }
       }
-      printf("Stopped after %lu sends.\n", send_count);
+      printf("Stopped after %lu send%s in %lu full send cycle%s.\n",
+             send_count, send_count == 1UL ? "" : "s",
+             send_cycle_count, send_cycle_count == 1UL ? "" : "s");
     } else {
       status = send_can_frames(channel_id, txmsgs, send_spec_count);
       if (status != J2534_NOERROR) {
