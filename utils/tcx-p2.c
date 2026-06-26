@@ -360,6 +360,25 @@ static unsigned long compute_min_send_interval_ms(const int *is_ext,
   return (unsigned long)ms;
 }
 
+static int round_delay_ms_up_10(unsigned long val, unsigned long *out)
+{
+  if (out == NULL || val == 0UL) {
+    return 0;
+  }
+
+  if ((val % 10UL) == 0UL) {
+    *out = val;
+    return 1;
+  }
+
+  if (val > ((unsigned long)-1) - 9UL) {
+    return 0;
+  }
+
+  *out = ((val + 9UL) / 10UL) * 10UL;
+  return 1;
+}
+
 static void sleep_ms_interruptible(unsigned long ms)
 {
   struct timespec req;
@@ -569,6 +588,7 @@ static void usage(const char *argv0)
   printf("                                      800000, 1000000\n");
   printf("  -s, --send <frame>         Send CAN frame. May be repeated up to %lu times.\n", MAX_TX_MSGS);
   printf("  -c, --count <count>        With -s, send the full -s frame list N times\n");
+  printf("  -d, --delay <ms>           With -s, delay before first TX. Rounded up to 10 ms\n");
   printf("  -r, --repeat <ms>          With -s, keep sending every N milliseconds\n");
   printf("  -p, --periodic <ms>        With one -s frame, start a J2534 periodic TX every N ms\n");
   printf("                             The app keeps running until Ctrl+C/SIGTERM, then stops it\n");
@@ -597,6 +617,7 @@ static void usage(const char *argv0)
   printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -\n", argv0);
   printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -c 5 tactrix_0 both\n", argv0);
   printf("  %s -s \"123#2 01 02\" -s \"124#1 AA\" -c 10 -r 400 -l -\n", argv0);
+  printf("  %s -s \"123#2 01 02\" -d 25 -\n", argv0);
 }
 
 int main(int argc, char **argv)
@@ -614,6 +635,7 @@ int main(int argc, char **argv)
   int listen_while_sending = 0;
   unsigned long repeat_ms = 0UL;
   unsigned long send_limit = 0UL;
+  unsigned long initial_delay_ms = 0UL;
   unsigned long periodic_ms = 0UL;
   unsigned long connect_flags = 0UL;
   unsigned long bitrate = DEFAULT_BITRATE;
@@ -708,6 +730,29 @@ int main(int argc, char **argv)
       continue;
     }
 
+    if (strcmp(a, "-d") == 0 || strcmp(a, "--delay") == 0) {
+      if (argi + 1 >= argc) {
+        printf("Missing value after %s\n", a);
+        usage(argv[0]);
+        return 2;
+      }
+      const char *v = argv[argi + 1];
+      char *endp = NULL;
+      unsigned long val = strtoul(v, &endp, 10);
+      if (endp == v || (endp != NULL && *endp != '\0') || val == 0UL) {
+        printf("Invalid initial delay in milliseconds: %s\n", v);
+        usage(argv[0]);
+        return 2;
+      }
+      if (!round_delay_ms_up_10(val, &initial_delay_ms)) {
+        printf("Initial delay value is too large: %s\n", v);
+        usage(argv[0]);
+        return 2;
+      }
+      argi += 2;
+      continue;
+    }
+
     if (strcmp(a, "-r") == 0 || strcmp(a, "--repeat") == 0) {
       if (argi + 1 >= argc) {
         printf("Missing value after %s\n", a);
@@ -788,6 +833,12 @@ int main(int argc, char **argv)
 
   if (send_limit != 0UL && send_spec_count == 0UL) {
     printf("--count/-c may only be used together with --send/-s\n");
+    usage(argv[0]);
+    return 2;
+  }
+
+  if (initial_delay_ms != 0UL && send_spec_count == 0UL) {
+    printf("--delay/-d may only be used together with --send/-s\n");
     usage(argv[0]);
     return 2;
   }
@@ -980,6 +1031,14 @@ int main(int argc, char **argv)
       listening_active = 1;
       printf("Filter installed (pass-all std): =%lu\n", fid_std);
       printf("Listening for incoming CAN frames while sending... (Ctrl+C to stop)\n");
+    }
+
+    if (initial_delay_ms != 0UL) {
+      printf("Initial TX delay: %lu ms\n", initial_delay_ms);
+      sleep_ms_interruptible(initial_delay_ms);
+      if (g_stop) {
+        goto cleanup;
+      }
     }
 
     if (periodic_ms != 0UL) {
