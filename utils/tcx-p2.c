@@ -41,11 +41,22 @@
 #define J2534_CAN_ID_BOTH  0x00000800UL
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_flush_standard_streams = 0;
 
 static void on_sigint(int sig)
 {
   (void)sig;
   g_stop = 1;
+  g_flush_standard_streams = 1;
+}
+
+static void flush_standard_streams_if_requested(void)
+{
+  if (g_flush_standard_streams) {
+    g_flush_standard_streams = 0;
+    fflush(stdout);
+    fflush(stderr);
+  }
 }
 
 static const char *j2534_err_str(int32_t status)
@@ -394,6 +405,7 @@ static void sleep_ms_interruptible(unsigned long ms)
     if (errno != EINTR) {
       break;
     }
+    flush_standard_streams_if_requested();
     req = rem;
   }
 }
@@ -1037,6 +1049,7 @@ int main(int argc, char **argv)
       printf("Initial TX delay: %lu ms\n", initial_delay_ms);
       sleep_ms_interruptible(initial_delay_ms);
       if (g_stop) {
+        flush_standard_streams_if_requested();
         goto cleanup;
       }
     }
@@ -1209,6 +1222,8 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    flush_standard_streams_if_requested();
+
     if (periodic_active) {
       int32_t stop_status = PassThruStopPeriodicMsg(channel_id, periodic_msg_id);
       if (stop_status != J2534_NOERROR) {
@@ -1298,6 +1313,8 @@ cleanup:
     }
   }
 
+  flush_standard_streams_if_requested();
+
   printf("Stopping...\n");
 
   status = PassThruStopMsgFilter(channel_id, fid_std);
@@ -1322,5 +1339,7 @@ cleanup:
   }
 
   printf("Done.\n");
+  fflush(stdout);
+  fflush(stderr);
   return 0;
 }
