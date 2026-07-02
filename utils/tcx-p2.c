@@ -470,13 +470,15 @@ static void print_can_frame(const PASSTHRU_MSG *m)
   unsigned long payload_len;
   int is_ext = 0;
 
+  const char* dir = (m->RxStatus & 0x1) ? "TX: " : "RX: ";
+
   if (m == NULL) {
     return;
   }
 
   if (m->DataSize < 4) {
-    printf("RX short msg: DataSize=%lu RxStatus=0x%08lx TxFlags=0x%08lx\n",
-           m->DataSize, m->RxStatus, m->TxFlags);
+    printf("%s short msg: DataSize=%lu RxStatus=0x%08lx TxFlags=0x%08lx\n",
+           dir, m->DataSize, m->RxStatus, m->TxFlags);
     return;
   }
 
@@ -489,7 +491,8 @@ static void print_can_frame(const PASSTHRU_MSG *m)
   can_id = is_ext ? (raw_id & 0x1FFFFFFFUL) : (raw_id & 0x7FFUL);
   payload_len = m->DataSize - payload_offset;
 
-  printf("ts=%lu proto=%lu %s id=0x%08lX dlc=%lu data",
+  printf("%s ts=%lu proto=%lu %s id=0x%08lX dlc=%lu data",
+         dir,
          m->Timestamp,
          m->ProtocolID,
          is_ext ? "EXT" : "STD",
@@ -1087,7 +1090,7 @@ int main(int argc, char **argv)
             goto cleanup;
           }
           for (unsigned long i = 0; i < num_msgs; ++i) {
-            printf("RX: ");
+            //printf("RX: ");
             print_can_frame(&msgs[i]);
           }
         } else {
@@ -1136,7 +1139,7 @@ int main(int argc, char **argv)
               goto cleanup;
             }
             for (unsigned long i = 0; i < num_msgs; ++i) {
-              printf("RX: ");
+              //printf("RX: ");
               print_can_frame(&msgs[i]);
             }
             continue;
@@ -1176,7 +1179,7 @@ int main(int argc, char **argv)
             goto cleanup;
           }
           for (unsigned long i = 0; i < num_msgs; ++i) {
-            printf("RX: ");
+            //printf("RX: ");
             print_can_frame(&msgs[i]);
           }
         } else {
@@ -1215,7 +1218,7 @@ int main(int argc, char **argv)
           goto cleanup;
         }
         for (unsigned long i = 0; i < num_msgs; ++i) {
-          printf("RX: ");
+          //printf("RX: ");
           print_can_frame(&msgs[i]);
         }
       }
