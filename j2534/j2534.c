@@ -129,9 +129,12 @@ static unsigned long tactrix_req_id = 1;
 #define TACTRIX_WRITE_REQ_MIN     1UL
 #define TACTRIX_WRITE_REQ_MAX     64UL
 #define TACTRIX_WRITE_REQ_COUNT   64U
+#define TACTRIX_RX_STATUS_TX_CONFIRM 0x00000001UL
 
 /*Forwared declare. */
 static void writelog(const char *str);
+static void writelogpassthrumsg(const PASSTHRU_MSG *msg);
+static int queue_msg(PASSTHRU_MSG *mBuf);
 
 typedef struct _tactrix_write_req
 {
@@ -142,6 +145,65 @@ typedef struct _tactrix_write_req
 
 static tactrix_write_req_t tactrix_write_reqs[TACTRIX_WRITE_REQ_COUNT];
 static uint64_t tactrix_write_req_busy_mask = 0;
+
+static PASSTHRU_MSG *tactrix_pending_ar_msg = NULL;
+static unsigned int tactrix_pending_ar_valid = FALSE;
+
+static void tactrix_clear_pending_ar(void)
+{
+	if (tactrix_pending_ar_msg)
+		free(tactrix_pending_ar_msg);
+
+	tactrix_pending_ar_msg = NULL;
+	tactrix_pending_ar_valid = FALSE;
+}
+
+static int tactrix_store_pending_ar(PASSTHRU_MSG *msg)
+{
+	if (!msg)
+		return FALSE;
+
+	/* Only one ar<> can be pending. If this ever happens, release the old
+	 * pending frame as normal RX before replacing it, preserving ordering.
+	 */
+	if (tactrix_pending_ar_valid && tactrix_pending_ar_msg)
+	{
+		if (!queue_msg(tactrix_pending_ar_msg))
+			return FALSE;
+	}
+
+	tactrix_pending_ar_msg = msg;
+	tactrix_pending_ar_valid = TRUE;
+
+	if (write_log)
+		writelog("\tStored pending ar<> while waiting for immediate aro on next read\n");
+
+	return TRUE;
+}
+
+static int tactrix_queue_pending_ar_as_rx(void)
+{
+	PASSTHRU_MSG *msg;
+
+	if (!tactrix_pending_ar_valid || !tactrix_pending_ar_msg)
+		return TRUE;
+
+	msg = tactrix_pending_ar_msg;
+	tactrix_pending_ar_msg = NULL;
+	tactrix_pending_ar_valid = FALSE;
+
+	if (write_log)
+		writelog("\tPending ar<> did not match next aro; queueing as normal RX\n");
+
+	if (!queue_msg(msg))
+	{
+		free(msg);
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 
 static int tactrix_is_channel_response(uint8_t response_ch)
 {
@@ -186,6 +248,64 @@ static const PASSTHRU_MSG *tactrix_find_write_req(unsigned long request_id)
 
 	idx = (unsigned int)(request_id - TACTRIX_WRITE_REQ_MIN);
 	return &tactrix_write_reqs[idx].msg;
+}
+
+static int tactrix_write_req_matches_msg(unsigned long request_id,
+	const PASSTHRU_MSG *msg)
+{
+	const PASSTHRU_MSG *req_msg = tactrix_find_write_req(request_id);
+
+	if (!req_msg || !msg)
+		return FALSE;
+
+	if (req_msg->DataSize != msg->DataSize)
+		return FALSE;
+
+	if (req_msg->DataSize > PM_DATA_LEN)
+		return FALSE;
+
+	return memcmp(req_msg->Data, msg->Data, req_msg->DataSize) == 0;
+}
+
+static int tactrix_queue_completed_write_req(unsigned long request_id,
+	const PASSTHRU_MSG *timestamp_msg)
+{
+	unsigned int idx;
+	PASSTHRU_MSG *queued_msg;
+
+	if (!tactrix_write_req_is_outstanding(request_id))
+		return FALSE;
+
+	idx = (unsigned int)(request_id - TACTRIX_WRITE_REQ_MIN);
+
+	queued_msg = (PASSTHRU_MSG *)calloc(1, sizeof(*queued_msg));
+	if (!queued_msg)
+		return FALSE;
+
+	*queued_msg = tactrix_write_reqs[idx].msg;
+
+	if (timestamp_msg)
+		queued_msg->Timestamp = timestamp_msg->Timestamp;
+
+	queued_msg->RxStatus |= TACTRIX_RX_STATUS_TX_CONFIRM;
+
+	if (!queue_msg(queued_msg))
+	{
+		free(queued_msg);
+		return FALSE;
+	}
+
+	if (write_log)
+	{
+		snprintf(log_msg, LM_LEN,
+			"\tCompleted write request id %lu as TX confirmation%s\n",
+			request_id, timestamp_msg ? " with ar timestamp" : "");
+		writelog(log_msg);
+		writelogpassthrumsg(queued_msg);
+	}
+
+	tactrix_clear_write_req_slot(idx);
+	return TRUE;
 }
 
 static int tactrix_alloc_write_req(const PASSTHRU_MSG *msg, unsigned long *request_id_out)
@@ -756,8 +876,8 @@ static const char *tactrix_msg_type_name(uint8_t packet_type)
 	}
 }
 
-static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
-	uint16_t offset, uint16_t *frame_len)
+static int decode_ar_channel_msg_alloc(const uint8_t *data, uint16_t data_len,
+	uint16_t offset, uint16_t *frame_len, PASSTHRU_MSG **msg_out)
 {
 	const uint8_t *p = data + offset;
 	uint8_t channel_id;
@@ -767,6 +887,9 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 	uint8_t pkt_len;
 	unsigned long dataSize = 0;
 	PASSTHRU_MSG *msgBuf = NULL;
+
+	if (msg_out)
+		*msg_out = NULL;
 
 	if (data_len - offset < 5)
 		return FALSE;
@@ -880,6 +1003,12 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 		writelogpassthrumsg(msgBuf);
 	}
 
+	if (msg_out)
+	{
+		*msg_out = msgBuf;
+		return TRUE;
+	}
+
 	if (!queue_msg(msgBuf))
 	{
 		free(msgBuf);
@@ -889,11 +1018,82 @@ static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
 	return TRUE;
 }
 
+static int decode_ar_channel_msg(const uint8_t *data, uint16_t data_len,
+	uint16_t offset, uint16_t *frame_len)
+{
+	return decode_ar_channel_msg_alloc(data, data_len, offset, frame_len, NULL);
+}
+
+static int parse_aro_response_at(const uint8_t *data, uint16_t data_len,
+	uint16_t offset, uint16_t *resp_len, uint32_t *request_id)
+{
+	const uint8_t *p;
+	uint16_t remaining;
+	uint16_t i = 3;
+
+	if (resp_len)
+		*resp_len = 0;
+	if (request_id)
+		*request_id = 0;
+
+	if (data_len - offset < 5)
+		return FALSE;
+
+	p = data + offset;
+	remaining = data_len - offset;
+
+	if (p[0] != 0x61 || p[1] != 0x72 || p[2] != 0x6F)
+		return FALSE;
+
+	if (p[i] == 0x20)
+	{
+		char reqbuf[16];
+		uint16_t n = 0;
+		unsigned long reqnum = 0;
+
+		i++;
+
+		while (i < remaining && p[i] != 0x0D &&
+			n < (sizeof(reqbuf) - 1))
+		{
+			reqbuf[n++] = (char)p[i++];
+		}
+
+		if (n == 0 || i + 1 >= remaining)
+			return FALSE;
+
+		if (p[i] != 0x0D || p[i + 1] != 0x0A)
+			return FALSE;
+
+		reqbuf[n] = '\0';
+		errno = 0;
+		reqnum = strtoul(reqbuf, NULL, 10);
+		if (!is_valid(reqnum))
+			return FALSE;
+
+		if (request_id)
+			*request_id = (uint32_t)reqnum;
+		if (resp_len)
+			*resp_len = i + 2;
+		return TRUE;
+	}
+
+	if (p[i] == 0x0D && p[i + 1] == 0x0A)
+	{
+		if (resp_len)
+			*resp_len = i + 2;
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
 static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 	uint8_t **last, uint16_t *lastn)
 {
 	uint16_t bytes_processed = 0;
 	unsigned int resp_count = 0;
+	unsigned int first_decoded_msg = TRUE;
 	TACTRIX_RESP **resps = NULL;
 
 	if (last)
@@ -925,12 +1125,116 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 			break;
 		}
 
+		/* A pending ar<> is allowed to match only the first decoded protocol
+		 * record in this process_incoming() invocation. This handles the case
+		 * where the Tactrix device sends ar<> and the following aro<> in two
+		 * separate libusb_bulk_transfer() reads.
+		 */
+		if (first_decoded_msg && tactrix_pending_ar_valid &&
+			tactrix_pending_ar_msg)
+		{
+			uint16_t aro_len = 0;
+			uint32_t request_id = 0;
+
+			if (parse_aro_response_at(buff, bufflen, bytes_processed,
+				&aro_len, &request_id) &&
+				request_id != 0 &&
+				tactrix_write_req_matches_msg(request_id,
+					tactrix_pending_ar_msg))
+			{
+				if (!tactrix_queue_completed_write_req(request_id,
+					tactrix_pending_ar_msg))
+					break;
+
+				if (!add_tactrix_resp(resps, &resp_count,
+					TACTRIX_RESP_OK, 0, request_id))
+					break;
+
+				if (write_log)
+				{
+					snprintf(log_msg, LM_LEN,
+						"\tMatched pending ar<> + aro %u as TX confirmation\n",
+						request_id);
+					writelog(log_msg);
+				}
+
+				tactrix_clear_pending_ar();
+				bytes_processed += aro_len;
+				first_decoded_msg = FALSE;
+				continue;
+			}
+
+			if (!tactrix_queue_pending_ar_as_rx())
+				break;
+		}
+
+		first_decoded_msg = FALSE;
+
 		if (tactrix_is_channel_response(p[2]))
 		{
 			uint16_t frame_len = 0;
+			PASSTHRU_MSG *ar_msg = NULL;
 
-			if (!decode_ar_channel_msg(buff, bufflen, bytes_processed, &frame_len))
+			if (!decode_ar_channel_msg_alloc(buff, bufflen, bytes_processed,
+				&frame_len, &ar_msg))
 				break;
+
+			if (ar_msg)
+			{
+				uint16_t aro_len = 0;
+				uint32_t request_id = 0;
+				uint16_t aro_offset = bytes_processed + frame_len;
+
+				if (aro_offset < bufflen &&
+					parse_aro_response_at(buff, bufflen, aro_offset,
+						&aro_len, &request_id) &&
+					request_id != 0 &&
+					tactrix_write_req_matches_msg(request_id, ar_msg))
+				{
+					if (!tactrix_queue_completed_write_req(request_id, ar_msg))
+					{
+						free(ar_msg);
+						break;
+					}
+
+					if (!add_tactrix_resp(resps, &resp_count,
+						TACTRIX_RESP_OK, 0, request_id))
+					{
+						free(ar_msg);
+						break;
+					}
+
+					if (write_log)
+					{
+						snprintf(log_msg, LM_LEN,
+							"\tMatched ar%c + aro %u as TX confirmation\n",
+							p[2], request_id);
+						writelog(log_msg);
+					}
+
+					free(ar_msg);
+					bytes_processed += frame_len + aro_len;
+					continue;
+				}
+
+				if (aro_offset >= bufflen)
+				{
+					if (!tactrix_store_pending_ar(ar_msg))
+					{
+						free(ar_msg);
+						break;
+					}
+
+					bytes_processed += frame_len;
+					continue;
+				}
+
+				if (!queue_msg(ar_msg))
+				{
+					free(ar_msg);
+					break;
+				}
+			}
 
 			bytes_processed += frame_len;
 			continue;
@@ -1041,7 +1345,7 @@ static TACTRIX_RESP **process_incoming(const uint8_t *buff, uint16_t bufflen,
 
 				request_id = (uint32_t)reqnum;
 
-				if (!tactrix_complete_write_req(request_id) && write_log)
+				if (!tactrix_queue_completed_write_req(request_id, NULL) && write_log)
 				{
 					snprintf(log_msg, LM_LEN,
 						"\tUnmatched aro for request id %u\n", request_id);
